@@ -10,3 +10,4 @@ test
 *.sqlite*
 local-mongo.mjs
 migrate.mjs
+/server.mjs
