@@ -290,7 +290,7 @@ async function importFile(req, raw = false) {
 }
 const assets = {
   "/": "index.html",
-  "/app.js": "app.js",
+  "/crm-client.js": "crm-client.js",
   "/styles.css": "styles.css",
 };
 export const app = async (req, res) => {

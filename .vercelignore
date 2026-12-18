@@ -1,0 +1,12 @@
+node_modules
+.git
+.github
+.vercel
+data
+test
+.env
+.env.*
+*.log
+*.sqlite*
+local-mongo.mjs
+migrate.mjs
