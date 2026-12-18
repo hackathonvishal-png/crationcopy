@@ -6,31 +6,44 @@ import { fileURLToPath } from "node:url";
 import ExcelJS from "exceljs";
 import { openStore, fail } from "./store.mjs";
 const root = dirname(fileURLToPath(import.meta.url));
-const store = await openStore();
-if (!(await store.hasUsers())) {
-  if (!process.env.ADMIN_PASSWORD || !process.env.ADMIN_EMAIL) {
-    console.error(
-      "Set ADMIN_EMAIL and ADMIN_PASSWORD (minimum 12 characters) to initialize the CRM.",
-    );
-    process.exit(1);
+let storePromise;
+async function getStore() {
+  if (!storePromise) {
+    storePromise = (async () => {
+      const s = await openStore();
+      if (!(await s.hasUsers())) {
+        if (!process.env.ADMIN_EMAIL || !process.env.ADMIN_PASSWORD)
+          throw Error(
+            "Set ADMIN_EMAIL and ADMIN_PASSWORD (minimum 12 characters) to initialize the CRM.",
+          );
+        await s.createUser({
+          name: process.env.ADMIN_NAME || "Administrator",
+          email: process.env.ADMIN_EMAIL,
+          password: process.env.ADMIN_PASSWORD,
+          role: "admin",
+        });
+      }
+      await s.recoverOutbox();
+      return s;
+    })();
   }
-  await store.createUser({
-    name: process.env.ADMIN_NAME || "Administrator",
-    email: process.env.ADMIN_EMAIL,
-    password: process.env.ADMIN_PASSWORD,
-    role: "admin",
-  });
+  return storePromise;
 }
-await store.recoverOutbox();
+const store = new Proxy({}, {
+  get(_, prop) {
+    return (...args) => getStore().then((s) => s[prop].apply(s, args));
+  },
+});
 const secure = process.env.COOKIE_SECURE === "true";
 const providerURL = process.env.MESSAGE_PROVIDER_URL;
-let workerBusy = false;
-if (providerURL) {
+function startWorker() {
+  if (!providerURL) return;
   if (
     new URL(providerURL).protocol !== "https:" ||
     !process.env.MESSAGE_PROVIDER_TOKEN
   )
     throw Error("Messaging requires HTTPS provider URL and token");
+  let workerBusy = false;
   setInterval(async () => {
     if (workerBusy) return;
     workerBusy = true;
@@ -280,7 +293,7 @@ const assets = {
   "/app.js": "app.js",
   "/styles.css": "styles.css",
 };
-const server = http.createServer(async (req, res) => {
+export const app = async (req, res) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("X-Frame-Options", "DENY");
   res.setHeader("Referrer-Policy", "no-referrer");
@@ -331,7 +344,10 @@ const server = http.createServer(async (req, res) => {
     if (m !== "GET" && req.headers["x-crm-request"] !== "1")
       fail("Invalid request origin", 403);
     if (p === "/api/login" && m === "POST") {
-      const ip = req.socket.remoteAddress,
+      const ip =
+          req.headers["x-forwarded-for"]?.split(",")[0]?.trim() ||
+          req.socket?.remoteAddress ||
+          "unknown",
         entry = attempts.get(ip) || { n: 0, until: Date.now() + 60000 };
       if (entry.until < Date.now()) {
         entry.n = 0;
@@ -574,22 +590,33 @@ const server = http.createServer(async (req, res) => {
       });
     else res.end();
   }
-});
-server.requestTimeout = 30000;
-const host = process.env.HOST || "0.0.0.0";
-let port = Number(process.env.PORT) || 3000;
-function retryBusyPort(error) {
-  if (error.code !== "EADDRINUSE" || port === 0) throw error;
-  const next = port === 65535 ? 0 : port + 1;
-  console.warn(`Port ${port} is busy. Trying ${next || "an available port"}.`);
-  port = next;
+};
+
+if (import.meta.main) {
+  try {
+    await getStore();
+    startWorker();
+  } catch (e) {
+    console.error(e.message || e);
+    process.exit(1);
+  }
+  const server = http.createServer(app);
+  server.requestTimeout = 30000;
+  const host = process.env.HOST || "0.0.0.0";
+  let port = Number(process.env.PORT) || 3000;
+  function retryBusyPort(error) {
+    if (error.code !== "EADDRINUSE" || port === 0) throw error;
+    const next = port === 65535 ? 0 : port + 1;
+    console.warn(`Port ${port} is busy. Trying ${next || "an available port"}.`);
+    port = next;
+    server.listen(port, host);
+  }
+  server.on("error", retryBusyPort);
+  server.once("listening", () => {
+    server.off("error", retryBusyPort);
+    const address = host === "0.0.0.0" ? "localhost" : host;
+    const hostname = address.includes(":") ? `[${address}]` : address;
+    console.log(`Leadflow CRM running on port ${server.address().port} at http://${hostname}:${server.address().port}`);
+  });
   server.listen(port, host);
 }
-server.on("error", retryBusyPort);
-server.once("listening", () => {
-  server.off("error", retryBusyPort);
-  const address = host === "0.0.0.0" ? "localhost" : host;
-  const hostname = address.includes(":") ? `[${address}]` : address;
-  console.log(`Leadflow CRM running on port ${server.address().port} at http://${hostname}:${server.address().port}`);
-});
-server.listen(port, host);
