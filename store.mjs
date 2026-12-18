@@ -1,203 +1,2150 @@
-import { DatabaseSync } from 'node:sqlite';
-import { randomBytes, scryptSync, timingSafeEqual, createHash } from 'node:crypto';
-export const statuses = ['Untouched','Contacting','Call Back','Interested','Not Interested','Not Workable','Enrolled','Converted'];
-export const temperatures=['Hot','Cold','Future Prospect'];
-export const lossReasons=['Price too high','Changed decision','Value not offered','Different course','Offline course','Competitor','Other'];
-export const eligibilityReasons=['Not eligible','Age below approved criteria','Age above approved criteria','Wrong number','Invalid number','Undergraduate / not working','Other'];
-export const outcomes=['Connected','Did not pick up','Switched off','No incoming','Busy','Wrong number','Invalid number'];
+import { MongoClient } from "mongodb";
+import {
+  randomBytes,
+  scryptSync,
+  timingSafeEqual,
+  createHash,
+} from "node:crypto";
+
+export const statuses = [
+  "Untouched",
+  "Contacting",
+  "Call Back",
+  "Interested",
+  "Not Interested",
+  "Not Workable",
+  "Enrolled",
+  "Converted",
+];
+export const temperatures = ["Hot", "Cold", "Future Prospect"];
+export const lossReasons = [
+  "Price too high",
+  "Changed decision",
+  "Value not offered",
+  "Different course",
+  "Offline course",
+  "Competitor",
+  "Other",
+];
+export const eligibilityReasons = [
+  "Not eligible",
+  "Age below approved criteria",
+  "Age above approved criteria",
+  "Wrong number",
+  "Invalid number",
+  "Undergraduate / not working",
+  "Other",
+];
+export const outcomes = [
+  "Connected",
+  "Did not pick up",
+  "Switched off",
+  "No incoming",
+  "Busy",
+  "Wrong number",
+  "Invalid number",
+];
 export const now = () => new Date().toISOString();
-export const fail = (message,status=400) => {throw Object.assign(new Error(message),{status});};
-export const clean = (s,max=500) => String(s??'').trim().slice(0,max);
-const hash = s => createHash('sha256').update(s).digest('hex');
-export function passwordHash(password) {const salt=randomBytes(16).toString('hex'); return salt+':'+scryptSync(password,salt,64).toString('hex');}
-export function verifyPassword(p,h){try{const [salt,key]=h.split(':');return timingSafeEqual(Buffer.from(key,'hex'),scryptSync(p,salt,64));}catch{return false;}}
-export function normalizePhone(v){let p=String(v??'').trim().replace(/[\s().-]/g,'');if(/^\d{10}$/.test(p))p='+91'+p;else if(/^91\d{10}$/.test(p))p='+'+p;return /^\+[1-9]\d{7,14}$/.test(p)?p:null;}
-export function openStore(path){
- const db=new DatabaseSync(path);db.exec(`PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
- CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,name TEXT NOT NULL,email TEXT UNIQUE COLLATE NOCASE NOT NULL,password TEXT NOT NULL,role TEXT NOT NULL CHECK(role IN ('admin','agent')),created_at TEXT NOT NULL);
- CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,user_id INTEGER REFERENCES users(id),expires TEXT NOT NULL);
- CREATE TABLE IF NOT EXISTS leads(id INTEGER PRIMARY KEY,name TEXT NOT NULL,phone TEXT NOT NULL UNIQUE,email TEXT NOT NULL DEFAULT '',course TEXT NOT NULL DEFAULT '',source TEXT NOT NULL DEFAULT '',owner_id INTEGER REFERENCES users(id),status TEXT NOT NULL DEFAULT 'Untouched',assignment_id INTEGER,assigned_at TEXT,updated_at TEXT NOT NULL,created_at TEXT NOT NULL,version INTEGER NOT NULL DEFAULT 0,follow_up TEXT);
- CREATE TABLE IF NOT EXISTS assignments(id INTEGER PRIMARY KEY,lead_id INTEGER NOT NULL REFERENCES leads(id),owner_id INTEGER NOT NULL REFERENCES users(id),by_id INTEGER NOT NULL REFERENCES users(id),start_at TEXT NOT NULL,end_at TEXT,final_status TEXT,reason TEXT);
- CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,lead_id INTEGER NOT NULL REFERENCES leads(id),assignment_id INTEGER REFERENCES assignments(id),actor_id INTEGER NOT NULL REFERENCES users(id),kind TEXT NOT NULL,previous_status TEXT,new_status TEXT,from_owner INTEGER REFERENCES users(id),to_owner INTEGER REFERENCES users(id),note TEXT NOT NULL DEFAULT '',follow_up TEXT,at TEXT NOT NULL);
- CREATE INDEX IF NOT EXISTS leads_owner ON leads(owner_id,status); CREATE INDEX IF NOT EXISTS events_time ON events(at,actor_id,kind); CREATE INDEX IF NOT EXISTS events_lead ON events(lead_id,id); CREATE INDEX IF NOT EXISTS assignments_owner ON assignments(owner_id,start_at);
- CREATE TRIGGER IF NOT EXISTS immutable_events_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT,'Event history is immutable'); END;
- CREATE TRIGGER IF NOT EXISTS immutable_events_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT,'Event history is immutable'); END;
- `);
- const get=(sql,...v)=>db.prepare(sql).get(...v),all=(sql,...v)=>db.prepare(sql).all(...v),run=(sql,...v)=>db.prepare(sql).run(...v);
- const tx=fn=>{db.exec('BEGIN IMMEDIATE');try{const r=fn();db.exec('COMMIT');return r;}catch(e){db.exec('ROLLBACK');throw e;}};
- // Additive migration: original status, dates and immutable event history are retained.
- const columns={users:{active:'INTEGER NOT NULL DEFAULT 1',available:'INTEGER NOT NULL DEFAULT 1',team:"TEXT NOT NULL DEFAULT 'Admissions'",capacity:'INTEGER NOT NULL DEFAULT 100'},leads:{temperature:"TEXT NOT NULL DEFAULT ''",reason:"TEXT NOT NULL DEFAULT ''",campaign:"TEXT NOT NULL DEFAULT ''",consent:"TEXT NOT NULL DEFAULT 'unknown'",consent_evidence:"TEXT NOT NULL DEFAULT ''",origin:"TEXT NOT NULL DEFAULT 'import'",archived_at:'TEXT',archive_reason:"TEXT NOT NULL DEFAULT ''",review:'INTEGER NOT NULL DEFAULT 0',enrollment_ref:"TEXT NOT NULL DEFAULT ''",enrollment_date:'TEXT',last_worked:'TEXT'},events:{outcome:"TEXT NOT NULL DEFAULT ''",direction:"TEXT NOT NULL DEFAULT ''",channel:"TEXT NOT NULL DEFAULT ''",duration:'INTEGER',request_id:'TEXT',metadata:"TEXT NOT NULL DEFAULT '{}'",campaign_id:'INTEGER'}};
- tx(()=>{for(const [table,fields] of Object.entries(columns)){const existing=new Set(all('PRAGMA table_info('+table+')').map(x=>x.name));for(const [k,v] of Object.entries(fields))if(!existing.has(k))db.exec('ALTER TABLE '+table+' ADD COLUMN '+k+' '+v);}
- db.exec(`
- CREATE UNIQUE INDEX IF NOT EXISTS events_request ON events(actor_id,request_id) WHERE request_id IS NOT NULL;
- CREATE INDEX IF NOT EXISTS events_calls ON events(lead_id,assignment_id,kind);
- CREATE INDEX IF NOT EXISTS events_actor_activity ON events(actor_id,at DESC,id DESC);
- CREATE INDEX IF NOT EXISTS leads_queue ON leads(archived_at,owner_id,status,follow_up);
- CREATE TABLE IF NOT EXISTS enquiries(id INTEGER PRIMARY KEY,lead_id INTEGER NOT NULL REFERENCES leads(id),external_id TEXT UNIQUE,course TEXT,source TEXT,campaign TEXT,at TEXT NOT NULL,consent TEXT,evidence TEXT);
- CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
- CREATE TABLE IF NOT EXISTS routing_rules(id INTEGER PRIMARY KEY,team TEXT NOT NULL,course TEXT NOT NULL DEFAULT '',source TEXT NOT NULL DEFAULT '',enabled INTEGER NOT NULL DEFAULT 1,cursor INTEGER NOT NULL DEFAULT 0);
- CREATE TABLE IF NOT EXISTS import_batches(id INTEGER PRIMARY KEY,actor_id INTEGER NOT NULL,created_at TEXT NOT NULL,result TEXT NOT NULL);
- CREATE TABLE IF NOT EXISTS notifications(id INTEGER PRIMARY KEY,user_id INTEGER NOT NULL,kind TEXT NOT NULL,dedupe TEXT NOT NULL,message TEXT NOT NULL,lead_id INTEGER,created_at TEXT NOT NULL,read_at TEXT,UNIQUE(user_id,kind,dedupe));
- CREATE TABLE IF NOT EXISTS campaigns(id INTEGER PRIMARY KEY,name TEXT NOT NULL,channel TEXT NOT NULL,template TEXT NOT NULL,segment TEXT NOT NULL,kind TEXT NOT NULL DEFAULT 'Campaign',scheduled_at TEXT NOT NULL,max_recipients INTEGER NOT NULL,status TEXT NOT NULL DEFAULT 'Draft',created_by INTEGER NOT NULL,approved_by INTEGER,created_at TEXT NOT NULL,approved_at TEXT);
- CREATE TABLE IF NOT EXISTS recipients(id INTEGER PRIMARY KEY,campaign_id INTEGER NOT NULL REFERENCES campaigns(id),lead_id INTEGER NOT NULL REFERENCES leads(id),status TEXT NOT NULL DEFAULT 'Queued',updated_at TEXT NOT NULL,UNIQUE(campaign_id,lead_id));
- CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY,kind TEXT NOT NULL,recipient TEXT NOT NULL,channel TEXT NOT NULL,body TEXT NOT NULL,lead_id INTEGER,campaign_id INTEGER,recipient_id INTEGER,status TEXT NOT NULL DEFAULT 'Queued',attempts INTEGER NOT NULL DEFAULT 0,next_at TEXT NOT NULL,dedupe TEXT UNIQUE NOT NULL,error TEXT NOT NULL DEFAULT '',provider_ref TEXT);
- CREATE INDEX IF NOT EXISTS outbox_due ON outbox(status,next_at);
- CREATE TABLE IF NOT EXISTS campaign_followups(campaign_id INTEGER PRIMARY KEY REFERENCES campaigns(id),template TEXT NOT NULL,delay_hours INTEGER NOT NULL);
- `);const outboxColumns=new Set(all('PRAGMA table_info(outbox)').map(x=>x.name));if(!outboxColumns.has('step'))db.exec('ALTER TABLE outbox ADD COLUMN step INTEGER NOT NULL DEFAULT 1');if(!outboxColumns.has('finished_at'))db.exec('ALTER TABLE outbox ADD COLUMN finished_at TEXT');});
- const publicUser=u=>({id:u.id,name:u.name,email:u.email,role:u.role,active:u.active,available:u.available,team:u.team,capacity:u.capacity});
- const admin=u=>{if(u.role!=='admin')fail('Administrator access required',403);};
- const required=(s,label,max=200)=>{const v=clean(s,max);if(!v)fail(label+' is required');return v;};
- const day=()=>new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Kolkata',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
- const dateOnly=v=>/^\d{4}-\d{2}-\d{2}$/.test(v||'')&&!Number.isNaN(Date.parse(v))&&new Date(v).toISOString().slice(0,10)===v;
- const dateTime=v=>{if(typeof v!=='string'||!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})?$/.test(v)||!dateOnly(v.slice(0,10)))fail('Choose a valid date and time');const value=new Date(/(Z|[+-]\d\d:\d\d)$/.test(v)?v:v+'+05:30');if(Number.isNaN(+value))fail('Invalid date and time');return value.toISOString();};
- const dates=(start,end)=>{if(!dateOnly(start)||!dateOnly(end)||start>end)fail('Choose a valid date range');return [new Date(start+'T00:00:00+05:30').toISOString(),new Date(Date.parse(end+'T00:00:00+05:30')+86400000).toISOString()];};
- const setting=(key,fallback)=>{const r=get('SELECT value FROM settings WHERE key=?',key);return r?JSON.parse(r.value):fallback;};
- const bool=v=>v===true||v===1||v==='1';
- function createUser({name,email,password,role='agent',team='Admissions',capacity=100}){name=required(name,'Name',100);email=clean(email,254).toLowerCase();if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||typeof password!=='string'||password.length<12||password.length>128||!['admin','agent'].includes(role))fail('Valid name, email and password (12–128 characters) required');if(get('SELECT id FROM users WHERE email=?',email))fail('Email already exists',409);capacity=Number(capacity);if(!Number.isSafeInteger(capacity)||capacity<1||capacity>20000)fail('Invalid capacity');const id=run('INSERT INTO users(name,email,password,role,created_at,team,capacity) VALUES(?,?,?,?,?,?,?)',name,email,passwordHash(password),role,now(),required(team,'Team',100),capacity).lastInsertRowid;return publicUser(get('SELECT * FROM users WHERE id=?',id));}
- function updateUser(actor,id,input){admin(actor);return tx(()=>{const u=get('SELECT * FROM users WHERE id=?',id);if(!u)fail('Employee not found',404);const role=input.role??u.role,active=input.active===undefined?u.active:Number(bool(input.active)),available=input.available===undefined?u.available:Number(bool(input.available)),capacity=Number(input.capacity??u.capacity);if(!['admin','agent'].includes(role)||!Number.isSafeInteger(capacity)||capacity<1||capacity>20000)fail('Invalid role or capacity');if(u.role==='admin'&&(!active||role!=='admin')&&get('SELECT count(*) n FROM users WHERE active=1 AND role=?','admin').n<=1)fail('At least one active administrator is required');if(role!=='agent'&&u.role==='agent'&&get('SELECT id FROM leads WHERE owner_id=? AND archived_at IS NULL LIMIT 1',id))fail('Transfer active leads before changing employee role');run('UPDATE users SET name=?,team=?,role=?,active=?,available=?,capacity=? WHERE id=?',required(input.name??u.name,'Name',100),required(input.team??u.team,'Team',100),role,active,available,capacity,id);if(!active||role!==u.role)run('DELETE FROM sessions WHERE user_id=?',id);if(!active)notifyAdmins('handoff',id+':'+now(),'Employee deactivated; review current assignments: '+u.name,null);return publicUser(get('SELECT * FROM users WHERE id=?',id));});}
- function login(email,password){if(typeof password!=='string'||password.length>128)fail('Invalid login',401);const u=get('SELECT * FROM users WHERE email=? AND active=1',clean(email,254));if(!u||!verifyPassword(password,u.password))fail('Invalid login',401);const token=randomBytes(32).toString('hex');run('DELETE FROM sessions WHERE expires<=?',now());run('INSERT INTO sessions VALUES(?,?,?)',hash(token),u.id,new Date(Date.now()+12*3600000).toISOString());return {token,user:publicUser(u)};}
- function session(token){if(!token)return null;const u=get('SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires>? AND u.active=1',hash(token),now());return u?publicUser(u):null;}
- function event({leadId,assignmentId=null,actor,kind,prev=null,next=null,from=null,to=null,note='',follow=null,at=now(),outcome='',direction='',channel='',duration=null,requestId=null,metadata={},campaignId=null}){return Number(run('INSERT INTO events(lead_id,assignment_id,actor_id,kind,previous_status,new_status,from_owner,to_owner,note,follow_up,at,outcome,direction,channel,duration,request_id,metadata,campaign_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',leadId,assignmentId,actor.id,kind,prev,next,from,to,note,follow,at,outcome,direction,channel,duration,requestId,JSON.stringify(metadata),campaignId).lastInsertRowid);}
- function notify(userId,kind,dedupe,message,leadId=null){const t=now(),r=run('INSERT OR IGNORE INTO notifications(user_id,kind,dedupe,message,lead_id,created_at) VALUES(?,?,?,?,?,?)',userId,kind,String(dedupe),message,leadId,t);if(r.changes&&setting('email_notifications',false)){const u=get('SELECT email FROM users WHERE id=? AND active=1',userId);if(u)run('INSERT OR IGNORE INTO outbox(kind,recipient,channel,body,next_at,dedupe) VALUES(?,?,?,?,?,?)','notification',u.email,'email',message,t,'notification:'+userId+':'+kind+':'+dedupe);}}
- function notifyAdmins(kind,dedupe,msg,leadId){for(const u of all("SELECT id FROM users WHERE role='admin' AND active=1"))notify(u.id,kind,dedupe,msg,leadId);}
- function linkedCampaigns(leadId){return all("SELECT DISTINCT c.id,c.name FROM campaigns c JOIN outbox o ON o.campaign_id=c.id WHERE o.lead_id=? AND o.status IN ('Sent','Delivered') AND COALESCE(o.finished_at,o.next_at)>=? ORDER BY c.id DESC",leadId,new Date(Date.now()-30*86400000).toISOString());}
- function attribution(leadId,id){if(!id)return null;const n=Number(id);if(!linkedCampaigns(leadId).some(c=>c.id===n))fail('Campaign must have a confirmed send within 30 days for this lead');return n;}
- const leadSelect=`SELECT l.*,u.name AS owner_name,u.active AS owner_active,
- (SELECT count(*) FROM events e WHERE e.lead_id=l.id AND e.kind='call' AND e.assignment_id=l.assignment_id) AS current_attempts,
- (SELECT count(*) FROM events e WHERE e.lead_id=l.id AND e.kind='call') AS lifetime_attempts,
- (SELECT count(*) FROM enquiries q WHERE q.lead_id=l.id) AS enquiry_count,
- (SELECT outcome FROM events e WHERE e.lead_id=l.id AND e.kind='call' ORDER BY e.id DESC LIMIT 1) AS last_outcome
- FROM leads l LEFT JOIN users u ON u.id=l.owner_id`;
- function access(actor,id){const l=get(leadSelect+' WHERE l.id=?',id);if(!l||(actor.role!=='admin'&&(l.owner_id!==actor.id||l.archived_at)))fail('Lead not found',404);return l;}
- function checkVersion(l,input){if(!Number.isInteger(input.version)||input.version!==l.version)fail('Lead changed. Refresh and try again.',409);}
- function eligible(u){return u&&u.role==='agent'&&u.active&&u.available;}
- const routable=l=>!l.archived_at&&!['Enrolled','Converted','Not Workable'].includes(l.status)&&l.consent!=='opt-out';
- function assignOne(actor,l,owner,reason){if(l.owner_id===owner.id)return false;const at=now();if(l.assignment_id)run('UPDATE assignments SET end_at=?,final_status=? WHERE id=? AND end_at IS NULL',at,l.status,l.assignment_id);const aid=Number(run('INSERT INTO assignments(lead_id,owner_id,by_id,start_at,reason) VALUES(?,?,?,?,?)',l.id,owner.id,actor.id,at,reason).lastInsertRowid);run("UPDATE leads SET owner_id=?,status='Untouched',assignment_id=?,assigned_at=?,updated_at=?,follow_up=NULL,temperature='',reason='',review=0,version=version+1 WHERE id=?",owner.id,aid,at,at,l.id);const eid=event({leadId:l.id,assignmentId:aid,actor,kind:l.owner_id?'transferred':'assigned',prev:l.status,next:'Untouched',from:l.owner_id,to:owner.id,note:reason,follow:l.follow_up,metadata:{previousReason:l.reason,temperature:l.temperature},at});notify(owner.id,'assignment',eid,'New lead assigned: '+l.name,l.id);return true;}
- function routeOne(actor,l){if(l.owner_id||!routable(l))return false;const rule=get("SELECT * FROM routing_rules WHERE enabled=1 AND (course='' OR course=?) AND (source='' OR source=?) ORDER BY (course!='')+(source!='') DESC,id LIMIT 1",l.course,l.source);if(rule){const pool=all(`SELECT u.* FROM users u WHERE role='agent' AND active=1 AND available=1 AND team=? AND (SELECT count(*) FROM leads l WHERE l.owner_id=u.id AND l.archived_at IS NULL AND l.status NOT IN ('Enrolled','Converted','Not Workable','Not Interested'))<u.capacity ORDER BY u.id`,rule.team);const owner=pool.find(x=>x.id>rule.cursor)||pool[0];if(owner){assignOne(actor,l,owner,'Automatic round robin · '+rule.team);run('UPDATE routing_rules SET cursor=? WHERE id=?',owner.id,rule.id);return true;}}notifyAdmins('unassigned',l.id,'Lead awaiting assignment: '+l.name,l.id);return false;}
- function validateRow(r){const name=clean(r?.name,200),phone=normalizePhone(r?.phone),email=clean(r?.email,254);if(!name||!phone||(email&&!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)))return null;return{name,phone,email,course:clean(r.course,200),source:clean(r.source,200),campaign:clean(r.campaign,200)};}
- function preview(actor,rows){admin(actor);if(!Array.isArray(rows)||!rows.length||rows.length>20000)fail('Upload 1–20,000 rows');const seen=new Set(),errors=[],valid=[];let duplicates=0,invalid=0;for(const [i,r] of rows.entries()){const v=validateRow(r);if(!v){invalid++;errors.push({row:i+2,reason:'Missing name, invalid phone or email'});}else if(seen.has(v.phone)||get('SELECT id FROM leads WHERE phone=?',v.phone)){duplicates++;errors.push({row:i+2,reason:'Duplicate phone'});}else{seen.add(v.phone);valid.push(v);}}return{inserted:valid.length,duplicates,invalid,errors,valid};}
- function insertLead(actor,v,origin='import',consent='unknown',evidence='',at=now()){const id=Number(run('INSERT INTO leads(name,phone,email,course,source,campaign,consent,consent_evidence,origin,updated_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)',v.name,v.phone,v.email,v.course,v.source,v.campaign,consent,evidence,origin,now(),at).lastInsertRowid);event({leadId:id,actor,kind:origin==='inbound'?'inbound':'imported',next:'Untouched',at:now()});return get('SELECT * FROM leads WHERE id=?',id);}
- function importRows(actor,rows,auto=false){admin(actor);return tx(()=>{const p=preview(actor,rows);let routed=0;for(const v of p.valid){const l=insertLead(actor,v);if(auto&&routeOne(actor,l))routed++;else if(!auto)notifyAdmins('unassigned',l.id,'Lead awaiting assignment: '+l.name,l.id);}const result={inserted:p.inserted,duplicates:p.duplicates,invalid:p.invalid,errors:p.errors,routed};const batchId=Number(run('INSERT INTO import_batches(actor_id,created_at,result) VALUES(?,?,?)',actor.id,now(),JSON.stringify(result)).lastInsertRowid);return{...result,batchId};});}
- function inbound(actor,input){admin(actor);const v=validateRow(input);if(!v)fail('Valid name and phone required');const external=clean(input.externalId,200)||null,consent=['opt-in','opt-out'].includes(input.consent)?input.consent:'unknown',evidence=consent==='unknown'?'':required(input.evidence,'Consent evidence',1000);const at=input.at?dateTime(input.at):now();return tx(()=>{if(external){const previous=get('SELECT * FROM enquiries WHERE external_id=?',external);if(previous)return{leadId:previous.lead_id,duplicate:true};}let l=get('SELECT * FROM leads WHERE phone=?',v.phone),repeat=!!l;if(!l)l=insertLead(actor,v,'inbound',consent,evidence,at);else if(consent==='opt-out')suppress(l,actor,evidence); // explicit opt-out is always honored; repeat enquiries never silently opt in
- const q=Number(run('INSERT INTO enquiries(lead_id,external_id,course,source,campaign,at,consent,evidence) VALUES(?,?,?,?,?,?,?,?)',l.id,external,v.course,v.source,v.campaign,at,consent,evidence).lastInsertRowid);
- event({leadId:l.id,assignmentId:l.assignment_id,actor,kind:repeat?'repeat enquiry':'enquiry',note:v.course+' · '+v.source,metadata:{enquiryId:q,at,campaign:v.campaign}});if(repeat){run('UPDATE leads SET review=1,version=version+1 WHERE id=?',l.id);notifyAdmins('repeat enquiry',q,'Repeat enquiry: '+l.name,l.id);}else if(input.autoAssign!==false)routeOne(actor,l);return{leadId:l.id,repeat,duplicate:false};});}
- function assign(actor,ids,ownerId,reason){admin(actor);if(!Array.isArray(ids)||!ids.length||ids.length>5000||ids.some(x=>!Number.isSafeInteger(x)))fail('Select 1–5,000 valid leads');const owner=get('SELECT * FROM users WHERE id=?',Number(ownerId));if(!eligible(owner))fail('Select an active available employee');reason=clean(reason,2000);return tx(()=>{let assigned=0,skipped=0;for(const id of new Set(ids)){const l=get('SELECT * FROM leads WHERE id=?',id);if(!l)fail('Lead not found',404);if(l.owner_id===owner.id||l.archived_at||['Enrolled','Converted'].includes(l.status)||l.consent==='opt-out'){skipped++;continue;}if((l.owner_id||l.status==='Not Workable')&&!reason)fail('A transfer reason is required');if(assignOne(actor,l,owner,reason))assigned++;}return{assigned,skipped};});}
- function autoAssign(actor,ids){admin(actor);if(!Array.isArray(ids)||!ids.length||ids.length>5000||ids.some(x=>!Number.isSafeInteger(x)))fail('Select valid leads');return tx(()=>{let assigned=0;for(const id of new Set(ids)){const l=access(actor,id);if(routeOne(actor,l))assigned++;}return{assigned,skipped:new Set(ids).size-assigned};});}
- function suppress(l,actor,evidence){run("UPDATE leads SET consent='opt-out',consent_evidence=?,version=version+1,updated_at=? WHERE id=?",evidence,now(),l.id);run("UPDATE recipients SET status='Suppressed',updated_at=? WHERE lead_id=? AND status IN ('Queued','Failed')",now(),l.id);run("UPDATE outbox SET status='Suppressed' WHERE lead_id=? AND status IN ('Queued','Failed')",l.id);event({leadId:l.id,assignmentId:l.assignment_id,actor,kind:'consent',note:'Opt-out: '+evidence});}
- function edit(actor,id,input){return tx(()=>{const l=access(actor,id);checkVersion(l,input);if(l.archived_at)fail('Restore archived lead first');if(input.consent==='opt-out'){suppress(l,actor,required(input.evidence,'Consent evidence',1000));return access(actor,id);}admin(actor);const v=validateRow({...l,...input});if(!v)fail('Valid name, phone and email required');if(get('SELECT id FROM leads WHERE phone=? AND id!=?',v.phone,id))fail('Phone already exists',409);const consent=input.consent??l.consent;if(!['unknown','opt-in','opt-out'].includes(consent))fail('Invalid consent');if(l.consent==='opt-out'&&consent==='unknown')fail('Document renewed opt-in to clear opt-out');const evidence=consent!==l.consent?required(input.evidence,'Consent evidence',1000):l.consent_evidence;run('UPDATE leads SET name=?,phone=?,email=?,course=?,source=?,campaign=?,consent=?,consent_evidence=?,updated_at=?,version=version+1 WHERE id=?',v.name,v.phone,v.email,v.course,v.source,v.campaign,consent,evidence,now(),id);event({leadId:id,assignmentId:l.assignment_id,actor,kind:'edited',note:'Contact details updated',metadata:{before:{name:l.name,phone:l.phone,email:l.email,course:l.course,source:l.source,consent:l.consent},after:{...v,consent}}});return access(actor,id);});}
- function work(actor,id,input){return tx(()=>{const l=access(actor,id);if(actor.role!=='agent'||l.owner_id!==actor.id)fail('Only current employee can log work',403);if(l.archived_at||['Enrolled','Converted'].includes(l.status))fail('Lead is closed; ask admin for review');const requestId=required(input.requestId,'Request ID',100);const old=get('SELECT lead_id,assignment_id FROM events WHERE actor_id=? AND request_id=?',actor.id,requestId);if(old){if(old.lead_id!==id||old.assignment_id!==l.assignment_id)fail('Request ID already used',409);return l;}checkVersion(l,input);
- const status=input.status,note=required(input.note,'Remarks',2000),outcome=clean(input.outcome,50);if(!statuses.includes(status)||['Untouched','Converted'].includes(status)||!outcomes.includes(outcome))fail('Select a valid status and call outcome');const direction=input.direction||'outbound';if(!['inbound','outbound'].includes(direction))fail('Invalid direction');if(direction==='outbound'&&l.consent==='opt-out')fail('Lead opted out of outreach',403);
- const temperature=status==='Interested'?input.temperature||'':'',reason=['Not Interested','Not Workable'].includes(status)?input.reason||'':'';if(status==='Interested'&&!temperatures.includes(temperature))fail('Select interest temperature');if(status==='Not Interested'&&!lossReasons.includes(reason))fail('Select loss reason');if(status==='Not Workable'&&!eligibilityReasons.includes(reason))fail('Select eligibility reason');if(['Interested','Enrolled','Not Interested'].includes(status)&&outcome!=='Connected'&&status!==l.status)fail('Log a connected conversation for this status');
- const follow=input.followUp?dateTime(input.followUp):null;if(status==='Call Back'&&!follow)fail('Call Back requires a follow-up date and time');const enrollmentRef=status==='Enrolled'?required(input.enrollmentRef,'Enrollment reference'):'';const enrollmentDate=status==='Enrolled'?input.enrollmentDate:null;if(status==='Enrolled'&&(!dateOnly(enrollmentDate)||!l.course))fail('Enrollment requires course and date');const duration=input.duration===''||input.duration==null?null:Number(input.duration);if(duration!==null&&(!Number.isInteger(duration)||duration<0||duration>86400))fail('Invalid duration');
- const prior=get("SELECT count(*) n FROM events WHERE lead_id=? AND assignment_id=? AND kind='call' AND outcome!='Connected'",id,l.assignment_id).n;const threshold=setting('retry_threshold',3),review=Number(status==='Not Workable'||(outcome!=='Connected'&&prior+1>=threshold));const at=now();run('UPDATE leads SET status=?,temperature=?,reason=?,follow_up=?,updated_at=?,last_worked=?,review=?,enrollment_ref=?,enrollment_date=?,version=version+1 WHERE id=?',status,temperature,reason,follow,at,at,review,enrollmentRef,enrollmentDate,id);
- const eid=event({leadId:id,assignmentId:l.assignment_id,actor,kind:'call',prev:l.status,next:status,from:l.owner_id,to:l.owner_id,note,follow,at,outcome,direction,channel:'phone',duration,requestId,campaignId:attribution(id,input.campaignId),metadata:{temperature,reason,previousFollowUp:l.follow_up,enrollmentRef,enrollmentDate}});if(review)notifyAdmins('review',eid,'Review requested: '+l.name,id);return access(actor,id);});}
- function archive(actor,id,input,restore=false){admin(actor);return tx(()=>{const l=access(actor,id);checkVersion(l,input);const reason=required(input.reason,'Reason',2000);if(restore?!l.archived_at:l.archived_at)fail('Lead already in requested state');const at=now();if(!restore){run("UPDATE recipients SET status='Suppressed',updated_at=? WHERE lead_id=? AND status IN ('Queued','Failed')",at,id);run("UPDATE outbox SET status='Suppressed' WHERE lead_id=? AND status IN ('Queued','Failed')",id);}run('UPDATE leads SET archived_at=?,archive_reason=?,updated_at=?,version=version+1 WHERE id=?',restore?null:at,restore?'':reason,at,id);event({leadId:id,assignmentId:l.assignment_id,actor,kind:restore?'restored':'archived',note:reason});return access(actor,id);});}
- function reviewLead(actor,id,input){admin(actor);return tx(()=>{const l=access(actor,id);checkVersion(l,input);const note=required(input.note,'Review note',2000);if(l.archived_at)fail('Restore lead first');let status=l.status,ref=l.enrollment_ref,dt=l.enrollment_date;if(input.confirmEnrollment){if(l.status!=='Converted'||!l.course||!dateOnly(input.enrollmentDate))fail('Only a legacy conversion with course and valid date can be verified');status='Enrolled';ref=required(input.enrollmentRef,'Enrollment reference');dt=input.enrollmentDate;}run('UPDATE leads SET review=0,status=?,enrollment_ref=?,enrollment_date=?,version=version+1,updated_at=? WHERE id=?',status,ref,dt,now(),id);event({leadId:id,assignmentId:l.assignment_id,actor,kind:'reviewed',prev:l.status,next:status,note,metadata:{ref,dt}});return access(actor,id);});}
- function communicate(actor,id,input){return tx(()=>{const l=access(actor,id);checkVersion(l,input);if(l.archived_at)fail('Archived lead');const direction=input.direction||'outbound',channel=input.channel;if(!['email','whatsapp'].includes(channel)||!['outbound','inbound'].includes(direction))fail('Invalid communication');if(direction==='outbound'&&l.consent==='opt-out')fail('Lead opted out',403);const note=required(input.note,'Communication note',2000);event({leadId:id,assignmentId:l.assignment_id,actor,kind:'communication',channel,direction,outcome:'Manual logged',note,campaignId:attribution(id,input.campaignId),at:now()});run('UPDATE leads SET last_worked=?,updated_at=?,version=version+1 WHERE id=?',now(),now(),id);return access(actor,id);});}
- function filter(actor,q={}){let clauses=[],args=[];if(bool(q.archive)){admin(actor);clauses.push('l.archived_at IS NOT NULL');}else clauses.push('l.archived_at IS NULL');if(actor.role!=='admin'){clauses.push('l.owner_id=?');args.push(actor.id);}else if(q.owner==='unassigned')clauses.push('l.owner_id IS NULL');else if(q.owner){clauses.push('l.owner_id=?');args.push(Number(q.owner));}
- for(const [k,f] of [['status','status'],['temperature','temperature'],['reason','reason'],['course','course'],['source','source'],['origin','origin'],['consent','consent']])if(q[k]){clauses.push('l.'+f+'=?');args.push(clean(q[k],200));}if(q.search){clauses.push('(l.name LIKE ? OR l.phone LIKE ? OR l.email LIKE ? OR l.course LIKE ? OR l.source LIKE ?)');args.push(...Array(5).fill('%'+clean(q.search,100)+'%'));}
- if(bool(q.review))clauses.push("(l.review=1 OR l.status='Converted')");if(bool(q.handoff)){admin(actor);clauses.push("(l.owner_id IS NULL OR EXISTS(SELECT 1 FROM users u WHERE u.id=l.owner_id AND u.active=0))");}if(bool(q.repeat))clauses.push('(SELECT count(*) FROM enquiries WHERE lead_id=l.id)>1');
- if(q.start||q.end){const [s,e]=dates(q.start,q.end);clauses.push("EXISTS (SELECT 1 FROM events ev WHERE ev.lead_id=l.id AND ev.kind IN ('worked','call','communication') AND ev.at>=? AND ev.at<?"+(actor.role==='agent'?' AND ev.actor_id=?':'')+')');args.push(s,e);if(actor.role==='agent')args.push(actor.id);}
- for(const [key,col] of [['created','created_at'],['assigned','assigned_at'],['callback','follow_up'],['worked','last_worked']])if(q[key+'Start']||q[key+'End']){const [s,e]=dates(q[key+'Start'],q[key+'End']);clauses.push(col==='follow_up'?"(CASE WHEN length(l.follow_up)=10 THEN l.follow_up||'T00:00:00+05:30' ELSE l.follow_up END) IS NOT NULL AND date(l.follow_up,CASE WHEN length(l.follow_up)=10 THEN '+0 minutes' ELSE '+330 minutes' END)>=? AND date(l.follow_up,CASE WHEN length(l.follow_up)=10 THEN '+0 minutes' ELSE '+330 minutes' END)<=?":'l.'+col+'>=? AND l.'+col+'<?');args.push(...(col==='follow_up'?[q[key+'Start'],q[key+'End']]:[s,e]));}
- if(q.due){const today=day(),tomorrow=new Date(Date.parse(today)+86400000).toISOString().slice(0,10);const d="date(l.follow_up,CASE WHEN length(l.follow_up)=10 THEN '+0 minutes' ELSE '+330 minutes' END)";clauses.push('l.follow_up IS NOT NULL');if(q.due==='overdue'){clauses.push("(CASE WHEN length(l.follow_up)=10 THEN l.follow_up<? ELSE l.follow_up<? END)");args.push(today,now());}else if(q.due==='today'||q.due==='tomorrow'){clauses.push(d+'=?');args.push(q.due==='today'?today:tomorrow);}else if(q.due==='upcoming'){clauses.push(d+'>?');args.push(today);}else fail('Invalid due filter');}
- if(q.outcome){clauses.push("EXISTS(SELECT 1 FROM events ev WHERE ev.lead_id=l.id AND ev.kind='call' AND ev.assignment_id=l.assignment_id AND ev.outcome=?)");args.push(q.outcome);}
- for(const [k,expr] of [['attempts',"(SELECT count(*) FROM events ev WHERE ev.lead_id=l.id AND ev.kind='call' AND ev.assignment_id=l.assignment_id)"],['age',"(julianday('now')-julianday(l.created_at))"]])if(q[k]!==undefined&&q[k]!==''){const n=Number(q[k]),op={eq:'=',lt:'<',gt:'>'}[q[k+'Op']||'eq'];if(!op||!Number.isSafeInteger(n)||n<0)fail('Invalid comparator');clauses.push(expr+op+'?');args.push(n);}return{where:' WHERE '+clauses.join(' AND '),args};}
- function list(actor,q={}){const{where,args}=filter(actor,q),limit=Math.min(Math.max(Math.floor(Number(q.limit)||50),1),200),page=Math.min(100000,Math.max(1,Math.floor(Number(q.page)||1)));return{total:get('SELECT count(*) n FROM leads l'+where,...args).n,items:all(leadSelect+where+' ORDER BY l.updated_at DESC,l.id DESC LIMIT ? OFFSET ?',...args,limit,(page-1)*limit)};}
- function detail(actor,id){const l=access(actor,id);const filter=actor.role==='admin'?'':' AND e.assignment_id=?';return{lead:l,linkedCampaigns:linkedCampaigns(id),history:all('SELECT e.*,a.name AS actor_name,f.name AS from_name,t.name AS to_name FROM events e JOIN users a ON a.id=e.actor_id LEFT JOIN users f ON f.id=e.from_owner LEFT JOIN users t ON t.id=e.to_owner WHERE e.lead_id=?'+filter+' ORDER BY e.id DESC',id,...(actor.role==='admin'?[]:[l.assignment_id])),assignments:actor.role==='admin'?all('SELECT a.*,u.name AS owner_name,b.name AS assigned_by FROM assignments a JOIN users u ON u.id=a.owner_id JOIN users b ON b.id=a.by_id WHERE lead_id=? ORDER BY a.id DESC',id):[],enquiries:actor.role==='admin'?all('SELECT * FROM enquiries WHERE lead_id=? ORDER BY id DESC',id):[]};}
- function summary(actor){const{where,args}=filter(actor);return all('SELECT status,count(*) AS count FROM leads l'+where+' GROUP BY status',...args);}
- function report(actor,start,end){const [s,e]=dates(start,end);const filter=actor.role==='admin'?'':' AND u.id=?';return all(`SELECT u.id,u.name,
- (SELECT count(*) FROM assignments a WHERE a.owner_id=u.id AND a.start_at>=? AND a.start_at<?) AS received,
- (SELECT count(*) FROM assignments a WHERE a.owner_id=u.id AND a.end_at>=? AND a.end_at<?) AS transferred_out,
- (SELECT count(DISTINCT lead_id) FROM events v WHERE v.actor_id=u.id AND v.kind IN ('worked','call','communication') AND v.at>=? AND v.at<?) AS worked,
- (SELECT count(*) FROM events v WHERE v.actor_id=u.id AND v.kind='call' AND v.at>=? AND v.at<?) AS attempts,
- (SELECT count(*) FROM events v WHERE v.actor_id=u.id AND v.kind='worked' AND v.at>=? AND v.at<?) AS legacy_updates,
- (SELECT count(DISTINCT lead_id) FROM events v WHERE v.actor_id=u.id AND v.kind='call' AND v.new_status='Interested' AND v.at>=? AND v.at<?) AS interested,
- (SELECT count(DISTINCT lead_id) FROM events v WHERE v.actor_id=u.id AND v.kind='call' AND v.new_status='Enrolled' AND v.at>=? AND v.at<?) AS enrolled,
- (SELECT count(*) FROM leads l WHERE l.owner_id=u.id AND l.status='Untouched' AND l.archived_at IS NULL) AS untouched_now
- FROM users u WHERE role='agent'`+filter+' ORDER BY u.name',s,e,s,e,s,e,s,e,s,e,s,e,s,e,...(actor.role==='admin'?[]:[actor.id]));}
- function dailyReport(actor,start,end){const [s,e]=dates(start,end);return all(`SELECT substr(datetime(v.at,'+5 hours','+30 minutes'),1,10) AS day,u.name,count(DISTINCT v.lead_id) AS worked,sum(v.kind='call') AS attempts,sum(v.kind='worked') AS legacy_updates FROM events v JOIN users u ON u.id=v.actor_id WHERE v.kind IN ('call','worked','communication') AND v.at>=? AND v.at<?`+(actor.role==='admin'?'':' AND v.actor_id=?')+' GROUP BY day,u.id ORDER BY day DESC,u.name',s,e,...(actor.role==='admin'?[]:[actor.id]));}
- function metrics(actor,start,end){const [s,e]=dates(start,end),f=actor.role==='admin'?'':' AND actor_id=?',args=actor.role==='admin'?[]:[actor.id];return get("SELECT count(DISTINCT lead_id) worked,sum(kind='call') attempts,count(DISTINCT CASE WHEN kind='call' AND new_status='Enrolled' THEN lead_id END) enrolled FROM events WHERE kind IN ('call','worked','communication') AND at>=? AND at<?"+f,s,e,...args);}
- // Live ownership and historical employee work are separate measures.
- // Assignment/reassignment events and automated campaign dispatches never count as employee work.
- const employeeActivityKinds = "('call','worked','communication','consent','edited','reviewed','archived','restored')";
- function teamPerformance(actor,employeeId=null){
-  admin(actor);
-  if(employeeId!==null&&(!Number.isSafeInteger(employeeId)||employeeId<1))fail('Invalid employee ID');
-  const rows=all(`
-   WITH inventory AS (
-    SELECT owner_id,count(*) AS assigned_now,
-      count(CASE WHEN status='Untouched' THEN 1 END) AS untouched_now,
-      count(CASE WHEN status='Contacting' THEN 1 END) AS contacting_now,
-      count(CASE WHEN status='Interested' THEN 1 END) AS interested_now,
-      count(CASE WHEN status='Interested' AND temperature='Hot' THEN 1 END) AS hot_now,
-      count(CASE WHEN status='Interested' AND temperature='Cold' THEN 1 END) AS cold_now,
-      count(CASE WHEN status='Interested' AND temperature='Future Prospect' THEN 1 END) AS future_now,
-      count(CASE WHEN status='Call Back' THEN 1 END) AS callback_now,
-      count(CASE WHEN status='Not Interested' THEN 1 END) AS not_interested_now,
-      count(CASE WHEN status='Not Workable' THEN 1 END) AS not_workable_now,
-      count(CASE WHEN status='Enrolled' THEN 1 END) AS enrolled_now,
-      count(CASE WHEN status='Converted' THEN 1 END) AS converted_now
-    FROM leads WHERE owner_id IS NOT NULL AND archived_at IS NULL GROUP BY owner_id
-   )
-   SELECT u.id,u.name,u.email,u.role,u.team,u.active,u.available,u.capacity,u.created_at,
-      COALESCE(i.assigned_now,0) assigned_now,COALESCE(i.untouched_now,0) untouched_now,
-      COALESCE(i.contacting_now,0) contacting_now,COALESCE(i.interested_now,0) interested_now,
-      COALESCE(i.hot_now,0) hot_now,COALESCE(i.cold_now,0) cold_now,COALESCE(i.future_now,0) future_now,
-      COALESCE(i.callback_now,0) callback_now,COALESCE(i.not_interested_now,0) not_interested_now,
-      COALESCE(i.not_workable_now,0) not_workable_now,COALESCE(i.enrolled_now,0) enrolled_now,
-      COALESCE(i.converted_now,0) converted_now,
-      e.id activity_id,e.at activity_at,e.kind activity_kind,e.lead_id activity_lead_id,l.name activity_lead_name,
-      e.outcome activity_outcome,e.new_status activity_status,e.note activity_note
-   FROM users u LEFT JOIN inventory i ON i.owner_id=u.id
-   LEFT JOIN events e ON e.id=(SELECT ev.id FROM events ev WHERE ev.actor_id=u.id AND ev.kind IN ${employeeActivityKinds} ORDER BY ev.at DESC,ev.id DESC LIMIT 1)
-   LEFT JOIN leads l ON l.id=e.lead_id
-   ${employeeId===null?'':'WHERE u.id=?'} ORDER BY u.name COLLATE NOCASE,u.id
-  `,...(employeeId===null?[]:[employeeId]));
-  return rows.map(({activity_id,activity_at,activity_kind,activity_lead_id,activity_lead_name,activity_outcome,activity_status,activity_note,...member})=>({
-   ...member,last_activity:activity_id===null?null:{id:activity_id,at:activity_at,kind:activity_kind,lead_id:activity_lead_id,lead_name:activity_lead_name,outcome:activity_outcome,new_status:activity_status,note:activity_note}
-  }));
- }
- function employeeActivity(actor,id,q={}){
-  admin(actor);
-  const member=teamPerformance(actor,id)[0];if(!member)fail('Employee not found',404);
-  const start=q.start??day(),end=q.end??day(),[s,e]=dates(start,end);
-  const page=Number(q.page??1),limit=Number(q.limit??20);
-  if(!Number.isSafeInteger(page)||page<1||page>100000||!Number.isSafeInteger(limit)||limit<1||limit>100)fail('Invalid activity pagination');
-  const range=`WHERE ev.actor_id=? AND ev.at>=? AND ev.at<? AND ev.kind IN ${employeeActivityKinds}`;
-  const period=get(`SELECT count(*) AS activities,
-      count(DISTINCT CASE WHEN ev.kind IN ('call','worked','communication') THEN ev.lead_id END) AS worked,
-      count(CASE WHEN ev.kind='call' THEN 1 END) AS calls,
-      count(DISTINCT CASE WHEN ev.kind='call' AND ev.new_status='Interested' THEN ev.lead_id END) AS interested,
-      count(DISTINCT CASE WHEN ev.kind='call' AND ev.new_status='Enrolled' THEN ev.lead_id END) AS enrolled,
-      count(CASE WHEN ev.kind='worked' THEN 1 END) AS legacy_updates
-     FROM events ev ${range}`,id,s,e);
-  const activity=all(`SELECT ev.id,ev.at,ev.kind,ev.lead_id,l.name lead_name,ev.previous_status,ev.new_status,ev.outcome,ev.direction,ev.channel,ev.note,ev.follow_up
-     FROM events ev JOIN leads l ON l.id=ev.lead_id ${range} ORDER BY ev.at DESC,ev.id DESC LIMIT ? OFFSET ?`,id,s,e,limit,(page-1)*limit);
-  return {member,start,end,period,activity,page,limit,total:period.activities};
- }
- function settings(actor,input){admin(actor);if(input){const threshold=Number(input.retryThreshold);if(!Number.isInteger(threshold)||threshold<1||threshold>20)fail('Retry threshold 1–20 required');tx(()=>{for(const [key,value] of [['retry_threshold',threshold],['email_notifications',bool(input.emailNotifications)]])run('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',key,JSON.stringify(value));});}return{retryThreshold:setting('retry_threshold',3),emailNotifications:setting('email_notifications',false),rules:all('SELECT * FROM routing_rules ORDER BY id')};}
- function routing(actor,input){admin(actor);const team=required(input.team,'Team',100),course=clean(input.course,200),source=clean(input.source,200),enabled=Number(bool(input.enabled));if(input.id){if(!run('UPDATE routing_rules SET team=?,course=?,source=?,enabled=? WHERE id=?',team,course,source,enabled,Number(input.id)).changes)fail('Rule not found',404);}else run('INSERT INTO routing_rules(team,course,source,enabled) VALUES(?,?,?,?)',team,course,source,enabled);return settings(actor);}
- function notifications(actor){const t=now(),today=day();if(actor.role==='admin')for(const l of all("SELECT id,name FROM leads WHERE archived_at IS NULL AND status='Untouched' AND created_at<=? ORDER BY created_at LIMIT 100",new Date(Date.now()-86400000).toISOString()))notify(actor.id,'ageing',l.id+':'+today,'Untouched lead older than 24 hours: '+l.name,l.id);for(const l of all("SELECT id,name,follow_up,owner_id FROM leads WHERE archived_at IS NULL AND owner_id=? AND follow_up IS NOT NULL AND (CASE WHEN length(follow_up)=10 THEN follow_up<=? ELSE follow_up<=? END)",actor.id,today,t))notify(actor.id,'callback',l.id+':'+l.follow_up,'Callback due: '+l.name,l.id);return all('SELECT * FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 100',actor.id);}
- function campaignAudience(actor,segment,channel,kind){admin(actor);const{where,args}=filter(actor,segment);const leads=all(leadSelect+where,...args);const seen=new Set(),eligible=[];for(const l of leads){if(l.consent!=='opt-in'||!l.consent_evidence||l.archived_at||l.status==='Not Workable'||l.status==='Converted'||(kind==='Student welcome'&&l.status!=='Enrolled')||(kind==='Prospect follow-up'&&!['Interested','Call Back'].includes(l.status)))continue;const dest=channel==='email'?l.email.toLowerCase():l.phone;if(!dest||seen.has(dest))continue;seen.add(dest);eligible.push(l);}return {audience:leads.length,eligible:eligible.length,excluded:leads.length-eligible.length,leads:eligible};}
- function campaignPreview(actor,input){const {leads,...r}=campaignAudience(actor,input.segment||{},input.channel,input.kind);return r;}
- function createCampaign(actor,input){admin(actor);return tx(()=>{const name=required(input.name,'Campaign name'),template=required(input.template,'Message',3000),channel=input.channel,kind=input.kind||'Campaign',schedule=dateTime(input.scheduledAt),max=Number(input.maxRecipients);if(!['email','whatsapp'].includes(channel)||!['Campaign','Student welcome','Prospect follow-up','Reminder'].includes(kind)||!Number.isInteger(max)||max<1||max>5000)fail('Choose channel, journey and recipient cap');const segment={};for(const k of ['course','source','temperature','status','createdStart','createdEnd','workedStart','workedEnd'])if(input.segment?.[k])segment[k]=clean(input.segment[k],200);campaignAudience(actor,segment,channel,kind);const followup=clean(input.followupTemplate,3000),delay=Number(input.followupHours||24);if(followup&&(!Number.isInteger(delay)||delay<24||delay>720))fail('Follow-up delay must be 24–720 hours');const id=Number(run('INSERT INTO campaigns(name,channel,template,segment,kind,scheduled_at,max_recipients,created_by,created_at) VALUES(?,?,?,?,?,?,?,?,?)',name,channel,template,JSON.stringify(segment),kind,schedule,max,actor.id,now()).lastInsertRowid);if(followup)run('INSERT INTO campaign_followups VALUES(?,?,?)',id,followup,delay);return get('SELECT * FROM campaigns WHERE id=?',id);});}
- function approveCampaign(actor,id){admin(actor);return tx(()=>{const c=get('SELECT * FROM campaigns WHERE id=?',id);if(!c||c.status!=='Draft')fail('Only draft campaigns can be approved');const a=campaignAudience(actor,JSON.parse(c.segment),c.channel,c.kind);if(!a.eligible)fail('No eligible consenting recipients');if(a.eligible>c.max_recipients)fail('Audience exceeds approved cap; narrow segment');for(const l of a.leads){const rid=Number(run('INSERT INTO recipients(campaign_id,lead_id,updated_at) VALUES(?,?,?)',id,l.id,now()).lastInsertRowid);run('INSERT INTO outbox(kind,recipient,channel,body,lead_id,campaign_id,recipient_id,next_at,dedupe) VALUES(?,?,?,?,?,?,?,?,?)','campaign',c.channel==='email'?l.email:l.phone,c.channel,c.template.replaceAll('{{name}}',l.name).replaceAll('{{course}}',l.course),l.id,id,rid,c.scheduled_at,'campaign:'+id+':'+l.id);}run("UPDATE campaigns SET status='Approved',approved_by=?,approved_at=? WHERE id=?",actor.id,now(),id);return{queued:a.eligible};});}
- function cancelCampaign(actor,id){admin(actor);return tx(()=>{if(!run("UPDATE campaigns SET status='Cancelled' WHERE id=? AND status IN ('Draft','Approved')",id).changes)fail('Campaign not cancellable');run("UPDATE outbox SET status='Suppressed' WHERE campaign_id=? AND status IN ('Queued','Failed')",id);run("UPDATE recipients SET status='Suppressed',updated_at=? WHERE campaign_id=? AND status IN ('Queued','Failed')",now(),id);return{ok:true};});}
- function campaigns(actor){admin(actor);return all(`SELECT c.*,count(r.id) audience,(SELECT count(DISTINCT recipient_id) FROM outbox WHERE campaign_id=c.id AND status='Queued') queued,
- (SELECT count(DISTINCT recipient_id) FROM outbox WHERE campaign_id=c.id AND status='Sent') sent,
- (SELECT count(DISTINCT recipient_id) FROM outbox WHERE campaign_id=c.id AND status='Delivered') delivered,
- (SELECT count(DISTINCT recipient_id) FROM outbox WHERE campaign_id=c.id AND status='Failed') failed,
- (SELECT count(DISTINCT recipient_id) FROM outbox WHERE campaign_id=c.id AND status='Suppressed') suppressed,
- (SELECT count(DISTINCT recipient_id) FROM outbox WHERE campaign_id=c.id AND status IN ('Sent','Delivered')) confirmed,
- (SELECT count(DISTINCT e.lead_id) FROM events e WHERE e.campaign_id=c.id AND e.kind='communication' AND e.direction='inbound') replies,
- (SELECT count(DISTINCT e.lead_id) FROM events e WHERE e.campaign_id=c.id AND e.kind='call' AND e.new_status='Interested') interested,
- (SELECT count(DISTINCT e.lead_id) FROM events e WHERE e.campaign_id=c.id AND e.kind='call' AND e.new_status='Enrolled') enrolled,
- (SELECT count(*) FROM recipients q JOIN leads l ON l.id=q.lead_id WHERE q.campaign_id=c.id AND l.consent='opt-out') opted_out
- FROM campaigns c LEFT JOIN recipients r ON r.campaign_id=c.id GROUP BY c.id ORDER BY c.id DESC`);}
- function campaignDetail(actor,id){admin(actor);const c=get('SELECT * FROM campaigns WHERE id=?',id);if(!c)fail('Campaign not found',404);return{campaign:c,followup:get('SELECT * FROM campaign_followups WHERE campaign_id=?',id)||null,recipients:all('SELECT r.*,l.name,l.status AS lead_status FROM recipients r JOIN leads l ON l.id=r.lead_id WHERE campaign_id=? ORDER BY r.id',id)};}
- function claimOutbox(){return tx(()=>{const o=get("SELECT * FROM outbox WHERE status IN ('Queued','Failed') AND attempts<3 AND next_at<=? ORDER BY id LIMIT 1",now());if(!o)return null;if(o.lead_id){const l=get('SELECT * FROM leads WHERE id=?',o.lead_id),c=get('SELECT * FROM campaigns WHERE id=?',o.campaign_id);const goalReached=o.step>1&&((c?.kind!=='Student welcome'&&l?.status==='Enrolled')||get("SELECT id FROM events WHERE lead_id=? AND campaign_id=? AND kind='communication' AND direction='inbound' LIMIT 1",o.lead_id,o.campaign_id));if(!l||!c||goalReached||l.archived_at||l.consent!=='opt-in'||!l.consent_evidence||l.status==='Not Workable'||l.status==='Converted'||c.status!=='Approved'||(c.channel==='email'?l.email:l.phone)!==o.recipient||(c.kind==='Prospect follow-up'&&!['Interested','Call Back'].includes(l.status))||(c.kind==='Student welcome'&&l.status!=='Enrolled')){run("UPDATE outbox SET status='Suppressed' WHERE id=?",o.id);run("UPDATE recipients SET status='Suppressed',updated_at=? WHERE id=?",now(),o.recipient_id);return null;}}else if(!get("SELECT id FROM users WHERE email=? AND active=1",o.recipient)){run("UPDATE outbox SET status='Suppressed' WHERE id=?",o.id);return null;}run("UPDATE outbox SET status='Sending',attempts=attempts+1 WHERE id=?",o.id);return o;});}
- function finishOutbox(id,{status,ref='',error=''}){if(!['Sent','Delivered','Failed'].includes(status))fail('Invalid provider status');return tx(()=>{const o=get("SELECT * FROM outbox WHERE id=? AND status='Sending'",id);if(!o)return;run('UPDATE outbox SET status=?,provider_ref=?,error=?,next_at=?,finished_at=? WHERE id=?',status,clean(ref,200),clean(error,300),new Date(Date.now()+60000*Math.pow(2,o.attempts)).toISOString(),now(),id);if(o.recipient_id){run('UPDATE recipients SET status=?,updated_at=? WHERE id=?',status,now(),o.recipient_id);const c=get('SELECT * FROM campaigns WHERE id=?',o.campaign_id),l=get('SELECT * FROM leads WHERE id=?',o.lead_id);event({leadId:l.id,assignmentId:l.assignment_id,actor:{id:c.approved_by},kind:'campaign communication',channel:o.channel,direction:'outbound',outcome:status,note:'Campaign: '+c.name,campaignId:c.id,metadata:{providerRef:ref,step:o.step}});const next=get('SELECT * FROM campaign_followups WHERE campaign_id=?',c.id);if(next&&o.step===1&&['Sent','Delivered'].includes(status)&&c.status==='Approved'&&l.consent==='opt-in'&&!l.archived_at){const due=new Date(Date.now()+next.delay_hours*3600000).toISOString();run('INSERT OR IGNORE INTO outbox(kind,recipient,channel,body,lead_id,campaign_id,recipient_id,next_at,dedupe,step) VALUES(?,?,?,?,?,?,?,?,?,2)','campaign',o.recipient,o.channel,next.template.replaceAll('{{name}}',l.name).replaceAll('{{course}}',l.course),l.id,c.id,o.recipient_id,due,'campaign:'+c.id+':'+l.id+':step2');}}});}
- function recoverOutbox(){// ambiguous in-flight messages are flagged; never automatically resend without provider idempotency
- run("UPDATE recipients SET status='Failed',updated_at=? WHERE id IN (SELECT recipient_id FROM outbox WHERE status='Sending')",now());run("UPDATE outbox SET status='Failed',attempts=3,error='Interrupted send; verify with provider before any retry' WHERE status='Sending'");}
- return{db,get,all,run,createUser,updateUser,login,session,logout:t=>run('DELETE FROM sessions WHERE token=?',hash(t||'')),preview,importRows,inbound,assign,autoAssign,work,edit,archive,reviewLead,communicate,list,detail,report,dailyReport,metrics,settings,routing,notifications,readNotifications:actor=>run('UPDATE notifications SET read_at=? WHERE user_id=? AND read_at IS NULL',now(),actor.id).changes,campaignPreview,createCampaign,approveCampaign,cancelCampaign,campaigns,campaignDetail,claimOutbox,finishOutbox,recoverOutbox,users:actor=>{admin(actor);return all('SELECT id,name,email,role,active,available,team,capacity,created_at FROM users ORDER BY name');},summary,teamPerformance,employeeActivity};
+export const fail = (message, status = 400) => {
+  throw Object.assign(new Error(message), { status });
+};
+export const clean = (s, max = 500) =>
+  String(s ?? "")
+    .trim()
+    .slice(0, max);
+const hash = (s) => createHash("sha256").update(s).digest("hex");
+export function passwordHash(password) {
+  const salt = randomBytes(16).toString("hex");
+  return salt + ":" + scryptSync(password, salt, 64).toString("hex");
+}
+export function verifyPassword(p, h) {
+  try {
+    const [salt, key] = String(h || "").split(":");
+    return timingSafeEqual(Buffer.from(key, "hex"), scryptSync(p, salt, 64));
+  } catch {
+    return false;
+  }
+}
+export function normalizePhone(v) {
+  let p = String(v ?? "")
+    .trim()
+    .replace(/[\s().-]/g, "");
+  if (/^\d{10}$/.test(p)) p = "+91" + p;
+  else if (/^91\d{10}$/.test(p)) p = "+" + p;
+  return /^\+[1-9]\d{7,14}$/.test(p) ? p : null;
+}
+
+export async function openStore(uri, database) {
+  const client = new MongoClient(
+    uri || process.env.MONGODB_URI || "mongodb://127.0.0.1:27017/leadflow_crm",
+    { serverSelectionTimeoutMS: 5000 },
+  );
+  try {
+    await client.connect();
+    const db = client.db(
+      database ||
+        process.env.MONGODB_DB ||
+        client.options.dbName ||
+        "leadflow_crm",
+    );
+    const hello = await db.command({ hello: 1 });
+    if (!hello.setName && hello.msg !== "isdbgrid")
+      throw Error(
+        "Leadflow requires a MongoDB replica set or Atlas for transactions",
+      );
+    const col = (name) => db.collection(name);
+    const usersC = col("users"),
+      sessionsC = col("sessions"),
+      leadsC = col("leads"),
+      assignC = col("assignments"),
+      eventsC = col("events"),
+      enqC = col("enquiries"),
+      settingsC = col("settings"),
+      rulesC = col("routing_rules"),
+      importsC = col("import_batches"),
+      notesC = col("notifications"),
+      campC = col("campaigns"),
+      recipC = col("recipients"),
+      outboxC = col("outbox"),
+      followC = col("campaign_followups"),
+      countersC = col("counters");
+    await Promise.all([
+      usersC.createIndex({ id: 1 }, { unique: true }),
+      usersC.createIndex({ email: 1 }, { unique: true }),
+      usersC.createIndex({ role: 1, active: 1 }),
+      sessionsC.createIndex({ token: 1 }, { unique: true }),
+      sessionsC.createIndex({ expires: 1 }),
+      leadsC.createIndex({ id: 1 }, { unique: true }),
+      leadsC.createIndex({ phone: 1 }, { unique: true }),
+      leadsC.createIndex({ owner_id: 1, status: 1 }),
+      leadsC.createIndex({ updated_at: -1, id: -1 }),
+      assignC.createIndex({ id: 1 }, { unique: true }),
+      assignC.createIndex({ lead_id: 1, id: -1 }),
+      assignC.createIndex({ owner_id: 1, start_at: 1 }),
+      eventsC.createIndex({ id: 1 }, { unique: true }),
+      eventsC.createIndex({ lead_id: 1, id: -1 }),
+      eventsC.createIndex({ actor_id: 1, at: -1, id: -1 }),
+      eventsC.createIndex(
+        { actor_id: 1, request_id: 1 },
+        {
+          unique: true,
+          partialFilterExpression: { request_id: { $type: "string" } },
+        },
+      ),
+      enqC.createIndex({ id: 1 }, { unique: true }),
+      enqC.createIndex({ lead_id: 1, id: -1 }),
+      enqC.createIndex(
+        { external_id: 1 },
+        {
+          unique: true,
+          partialFilterExpression: { external_id: { $type: "string" } },
+        },
+      ),
+      notesC.createIndex({ user_id: 1, id: -1 }),
+      notesC.createIndex({ user_id: 1, kind: 1, dedupe: 1 }, { unique: true }),
+      rulesC.createIndex({ id: 1 }, { unique: true }),
+      campC.createIndex({ id: 1 }, { unique: true }),
+      recipC.createIndex({ id: 1 }, { unique: true }),
+      recipC.createIndex({ campaign_id: 1, lead_id: 1 }, { unique: true }),
+      outboxC.createIndex({ id: 1 }, { unique: true }),
+      outboxC.createIndex({ dedupe: 1 }, { unique: true, sparse: true }),
+      outboxC.createIndex({ status: 1, next_at: 1, id: 1 }),
+      importsC.createIndex({ id: 1 }, { unique: true }),
+      followC.createIndex({ campaign_id: 1 }, { unique: true }),
+    ]);
+
+    const api = operations();
+    const writes = [
+      "createUser",
+      "updateUser",
+      "login",
+      "importRows",
+      "inbound",
+      "assign",
+      "autoAssign",
+      "work",
+      "edit",
+      "archive",
+      "reviewLead",
+      "communicate",
+      "settings",
+      "routing",
+      "notifications",
+      "createCampaign",
+      "approveCampaign",
+      "cancelCampaign",
+      "claimOutbox",
+      "finishOutbox",
+      "recoverOutbox",
+    ];
+    for (const key of writes)
+      api[key] = async (...args) => {
+        try {
+          return await client.withSession((session) =>
+            session.withTransaction(() => operations(session)[key](...args)),
+          );
+        } catch (e) {
+          if (e.code === 11000) fail("Duplicate record", 409);
+          throw e;
+        }
+      };
+    return { ...api, db, close: () => client.close() };
+    function operations(mongoSession) {
+      const opts = { session: mongoSession };
+      const one = (c, query, options) =>
+        c.findOne(query, { ...opts, ...options });
+      const many = (c, query = {}, sort = { id: 1 }, limit = 0, projection) =>
+        c
+          .find(query, { ...opts, projection })
+          .sort(sort)
+          .limit(limit)
+          .toArray();
+      const count = (c, q) => c.countDocuments(q, opts);
+      const distinct = (c, key, q) => c.distinct(key, q, opts);
+      async function insert(c, values) {
+        const id = await nextId(c.collectionName);
+        await c.insertOne({ ...values, id }, opts);
+        return id;
+      }
+      async function change(c, id, fields) {
+        return (await c.updateOne({ id }, { $set: fields }, opts)).matchedCount;
+      }
+      async function updateLead(id, fields) {
+        await leadsC.updateOne(
+          { id },
+          { $set: fields, $inc: { version: 1 } },
+          opts,
+        );
+      }
+      async function queue(values) {
+        await insert(outboxC, {
+          status: "Queued",
+          attempts: 0,
+          step: 1,
+          error: "",
+          provider_ref: "",
+          ...values,
+        });
+      }
+      async function nextId(name) {
+        const r = await countersC.findOneAndUpdate(
+          { _id: name },
+          { $inc: { seq: 1 } },
+          { ...opts, upsert: true, returnDocument: "after" },
+        );
+        return r.seq;
+      }
+      const pubUser = (u) =>
+        u
+          ? {
+              id: u.id,
+              name: u.name,
+              email: u.email,
+              role: u.role,
+              active: !!u.active,
+              available: !!u.available,
+              team: u.team || "Admissions",
+              capacity: u.capacity ?? 100,
+            }
+          : null;
+      const admin = (u) => {
+        if (!u || u.role !== "admin")
+          fail("Administrator access required", 403);
+      };
+      const required = (s, label, max = 200) => {
+        const v = clean(s, max);
+        if (!v) fail(label + " is required");
+        return v;
+      };
+      const day = () =>
+        new Intl.DateTimeFormat("en-CA", {
+          timeZone: "Asia/Kolkata",
+          year: "numeric",
+          month: "2-digit",
+          day: "2-digit",
+        }).format(new Date());
+      const dateOnly = (v) =>
+        /^\d{4}-\d{2}-\d{2}$/.test(v || "") &&
+        !Number.isNaN(Date.parse(v)) &&
+        new Date(v).toISOString().slice(0, 10) === v;
+      const dateTime = (v) => {
+        if (
+          typeof v !== "string" ||
+          !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})?$/.test(
+            v,
+          ) ||
+          !dateOnly(v.slice(0, 10))
+        )
+          fail("Choose a valid date and time");
+        const value = new Date(/(Z|[+-]\d\d:\d\d)$/.test(v) ? v : v + "+05:30");
+        if (Number.isNaN(+value)) fail("Invalid date and time");
+        return value.toISOString();
+      };
+      const dates = (start, end) => {
+        if (!dateOnly(start) || !dateOnly(end) || start > end)
+          fail("Choose a valid date range");
+        return [
+          new Date(start + "T00:00:00+05:30").toISOString(),
+          new Date(
+            Date.parse(end + "T00:00:00+05:30") + 86400000,
+          ).toISOString(),
+        ];
+      };
+      const asInt = (v, d = 0) => {
+        const n = Number(v);
+        return Number.isFinite(n) ? Math.floor(n) : d;
+      };
+      const bool = (v) => v === true || v === 1 || v === "1" || v === "true";
+      const settingGet = async (key, fallback) => {
+        const r = await one(settingsC, { _id: key });
+        return r ? r.value : fallback;
+      };
+      const settingSet = async (key, value) => {
+        await settingsC.updateOne(
+          { _id: key },
+          { $set: { value } },
+          { ...opts, upsert: true },
+        );
+      };
+
+      async function createUser({
+        name,
+        email,
+        password,
+        role = "agent",
+        team = "Admissions",
+        capacity = 100,
+      }) {
+        name = required(name, "Name", 100);
+        email = clean(email, 254).toLowerCase();
+        if (
+          !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
+          typeof password !== "string" ||
+          password.length < 12 ||
+          password.length > 128 ||
+          !["admin", "agent"].includes(role)
+        )
+          fail("Valid name, email and password (12-128 characters) required");
+        if (await one(usersC, { email })) fail("Email already exists", 409);
+        capacity = Number(capacity);
+        if (!Number.isSafeInteger(capacity) || capacity < 1 || capacity > 20000)
+          fail("Invalid capacity");
+        const u = {
+          id: await nextId("users"),
+          name,
+          email,
+          password: passwordHash(password),
+          role,
+          created_at: now(),
+          team: required(team, "Team", 100),
+          capacity,
+          active: 1,
+          available: 1,
+        };
+        await usersC.insertOne(u, opts);
+        return pubUser(u);
+      }
+      async function updateUser(actor, id, input) {
+        admin(actor);
+        const u = await one(usersC, { id: Number(id) });
+        if (!u) fail("Employee not found", 404);
+        const role = input.role ?? u.role,
+          active =
+            input.active === undefined ? u.active : bool(input.active) ? 1 : 0,
+          available =
+            input.available === undefined
+              ? u.available
+              : bool(input.available)
+                ? 1
+                : 0,
+          capacity = Number(input.capacity ?? u.capacity);
+        if (
+          !["admin", "agent"].includes(role) ||
+          !Number.isSafeInteger(capacity) ||
+          capacity < 1 ||
+          capacity > 20000
+        )
+          fail("Invalid role or capacity");
+        if (
+          u.role === "admin" &&
+          (!active || role !== "admin") &&
+          (await count(usersC, { active: 1, role: "admin" })) <= 1
+        )
+          fail("At least one active administrator is required");
+        if (
+          role !== "agent" &&
+          u.role === "agent" &&
+          (await one(leadsC, { owner_id: u.id, archived_at: null }))
+        )
+          fail("Transfer active leads before changing employee role");
+        await usersC.updateOne(
+          { id: u.id },
+          {
+            $set: {
+              name: required(input.name ?? u.name, "Name", 100),
+              team: required(input.team ?? u.team, "Team", 100),
+              role,
+              active,
+              available,
+              capacity,
+            },
+          },
+          opts,
+        );
+        if (!active || role !== u.role)
+          await sessionsC.deleteMany({ user_id: u.id }, opts);
+        if (!active)
+          await notifyAdmins(
+            "handoff",
+            u.id + ":" + now(),
+            "Employee deactivated; review current assignments: " + u.name,
+            null,
+          );
+        return pubUser(await one(usersC, { id: u.id }));
+      }
+      async function login(email, password) {
+        if (typeof password !== "string" || password.length > 128)
+          fail("Invalid login", 401);
+        const u = await one(usersC, {
+          email: clean(email, 254).toLowerCase(),
+          active: 1,
+        });
+        if (!u || !verifyPassword(password, u.password))
+          fail("Invalid login", 401);
+        const token = randomBytes(32).toString("hex");
+        await sessionsC.deleteMany({ expires: { $lte: now() } }, opts);
+        await sessionsC.insertOne(
+          {
+            token: hash(token),
+            user_id: u.id,
+            expires: new Date(Date.now() + 12 * 3600000).toISOString(),
+          },
+          opts,
+        );
+        return { token, user: pubUser(u) };
+      }
+      async function session(token) {
+        if (!token) return null;
+        const s = await one(sessionsC, {
+          token: hash(token),
+          expires: { $gt: now() },
+        });
+        if (!s) return null;
+        const u = await one(usersC, { id: s.user_id, active: 1 });
+        return u ? pubUser(u) : null;
+      }
+      async function logout(token) {
+        if (token) await sessionsC.deleteOne({ token: hash(token) }, opts);
+      }
+
+      async function addEvent({
+        leadId,
+        assignmentId = null,
+        actor,
+        kind,
+        prev = null,
+        next = null,
+        from = null,
+        to = null,
+        note = "",
+        follow = null,
+        at = now(),
+        outcome = "",
+        direction = "",
+        channel = "",
+        duration = null,
+        requestId = null,
+        metadata = {},
+        campaignId = null,
+      }) {
+        const e = {
+          id: await nextId("events"),
+          lead_id: leadId,
+          assignment_id: assignmentId,
+          actor_id: actor.id,
+          kind,
+          previous_status: prev,
+          new_status: next,
+          from_owner: from,
+          to_owner: to,
+          note: note || "",
+          follow_up: follow || null,
+          at,
+          outcome: outcome || "",
+          direction: direction || "",
+          channel: channel || "",
+          duration: duration ?? null,
+          request_id: requestId || null,
+          metadata: metadata || {},
+          campaign_id: campaignId ?? null,
+        };
+        await eventsC.insertOne(e, opts);
+        return e.id;
+      }
+      async function notify(userId, kind, dedupe, message, leadId = null) {
+        const doc = {
+          id: await nextId("notifications"),
+          user_id: userId,
+          kind,
+          dedupe: String(dedupe),
+          message,
+          lead_id: leadId,
+          created_at: now(),
+          read_at: null,
+        };
+        const result = await notesC.updateOne(
+          { user_id: userId, kind, dedupe: doc.dedupe },
+          { $setOnInsert: doc },
+          { ...opts, upsert: true },
+        );
+        if (
+          result.upsertedCount &&
+          (await settingGet("email_notifications", false))
+        ) {
+          const u = await one(usersC, { id: userId, active: 1 });
+          if (u)
+            await queue({
+              kind: "notification",
+              recipient: u.email,
+              channel: "email",
+              body: message,
+              next_at: now(),
+              dedupe: "notification:" + userId + ":" + kind + ":" + dedupe,
+            });
+        }
+      }
+      async function notifyAdmins(kind, dedupe, msg, leadId) {
+        const admins = await usersC
+          .find({ role: "admin", active: 1 }, opts)
+          .project({ id: 1 })
+          .toArray();
+        for (const a of admins) await notify(a.id, kind, dedupe, msg, leadId);
+      }
+
+      async function linkedCampaigns(leadId) {
+        const ids = await distinct(outboxC, "campaign_id", {
+          lead_id: leadId,
+          status: { $in: ["Sent", "Delivered"] },
+          finished_at: {
+            $gte: new Date(Date.now() - 30 * 86400000).toISOString(),
+          },
+        });
+        return many(campC, { id: { $in: ids } }, { id: -1 }, 0, {
+          id: 1,
+          name: 1,
+        });
+      }
+      async function attribution(leadId, id) {
+        if (!id) return null;
+        const n = Number(id);
+        if (!(await linkedCampaigns(leadId)).some((c) => c.id === n))
+          fail(
+            "Campaign must have a confirmed send within 30 days for this lead",
+          );
+        return n;
+      }
+      async function access(actor, id) {
+        const l = await one(leadsC, { id });
+        if (
+          !l ||
+          (actor.role !== "admin" && (l.owner_id !== actor.id || l.archived_at))
+        )
+          fail("Lead not found", 404);
+        return (await enrich([l]))[0];
+      }
+      function checkVersion(l, input) {
+        if (!Number.isInteger(input.version) || input.version !== l.version)
+          fail("Lead changed. Refresh and try again.", 409);
+      }
+      function eligible(u) {
+        return u && u.role === "agent" && u.active && u.available;
+      }
+      const routable = (l) =>
+        !l.archived_at &&
+        !["Enrolled", "Converted", "Not Workable"].includes(l.status) &&
+        l.consent !== "opt-out";
+      async function assignOne(actor, l, owner, reason) {
+        if (l.owner_id === owner.id) return false;
+        const at = now();
+        if (l.assignment_id)
+          await change(assignC, l.assignment_id, {
+            end_at: at,
+            final_status: l.status,
+          });
+        const aid = await insert(assignC, {
+          lead_id: l.id,
+          owner_id: owner.id,
+          by_id: actor.id,
+          start_at: at,
+          reason,
+          end_at: null,
+          final_status: null,
+        });
+        await updateLead(l.id, {
+          owner_id: owner.id,
+          status: "Untouched",
+          assignment_id: aid,
+          assigned_at: at,
+          updated_at: at,
+          follow_up: null,
+          temperature: "",
+          reason: "",
+          review: 0,
+        });
+        const eid = await addEvent({
+          leadId: l.id,
+          assignmentId: aid,
+          actor,
+          kind: l.owner_id ? "transferred" : "assigned",
+          prev: l.status,
+          next: "Untouched",
+          from: l.owner_id,
+          to: owner.id,
+          note: reason,
+          follow: l.follow_up,
+          metadata: { previousReason: l.reason, temperature: l.temperature },
+          at,
+        });
+        await notify(
+          owner.id,
+          "assignment",
+          eid,
+          "New lead assigned: " + l.name,
+          l.id,
+        );
+        return true;
+      }
+      async function routeOne(actor, l) {
+        if (l.owner_id || !routable(l)) return false;
+        const score = (r) => Number(!!r.course) + Number(!!r.source);
+        const rule = (
+          await many(rulesC, {
+            enabled: 1,
+            course: { $in: ["", l.course] },
+            source: { $in: ["", l.source] },
+          })
+        ).sort((a, b) => score(b) - score(a))[0];
+        if (rule) {
+          const pool = await many(usersC, {
+            role: "agent",
+            active: 1,
+            available: 1,
+            team: rule.team,
+          });
+          for (const owner of [
+            ...pool.filter((u) => u.id > rule.cursor),
+            ...pool.filter((u) => u.id <= rule.cursor),
+          ]) {
+            if (
+              (await count(leadsC, {
+                owner_id: owner.id,
+                archived_at: null,
+                status: {
+                  $nin: [
+                    "Enrolled",
+                    "Converted",
+                    "Not Workable",
+                    "Not Interested",
+                  ],
+                },
+              })) >= owner.capacity
+            )
+              continue;
+            await assignOne(
+              actor,
+              l,
+              owner,
+              "Automatic round robin · " + rule.team,
+            );
+            await change(rulesC, rule.id, { cursor: owner.id });
+            return true;
+          }
+        }
+        await notifyAdmins(
+          "unassigned",
+          l.id,
+          "Lead awaiting assignment: " + l.name,
+          l.id,
+        );
+        return false;
+      }
+      function validateRow(r) {
+        const name = clean(r?.name, 200),
+          phone = normalizePhone(r?.phone),
+          email = clean(r?.email, 254);
+        if (
+          !name ||
+          !phone ||
+          (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
+        )
+          return null;
+        return {
+          name,
+          phone,
+          email,
+          course: clean(r.course, 200),
+          source: clean(r.source, 200),
+          campaign: clean(r.campaign, 200),
+        };
+      }
+      async function preview(actor, rows) {
+        admin(actor);
+        if (!Array.isArray(rows) || !rows.length || rows.length > 20000)
+          fail("Upload 1–20,000 rows");
+        const seen = new Set(
+            await distinct(leadsC, "phone", {
+              phone: {
+                $in: rows.map((r) => normalizePhone(r?.phone)).filter(Boolean),
+              },
+            }),
+          ),
+          errors = [],
+          valid = [];
+        let duplicates = 0,
+          invalid = 0;
+        for (const [i, r] of rows.entries()) {
+          const v = validateRow(r);
+          if (!v) {
+            invalid++;
+            errors.push({
+              row: i + 2,
+              reason: "Missing name, invalid phone or email",
+            });
+          } else if (seen.has(v.phone)) {
+            duplicates++;
+            errors.push({ row: i + 2, reason: "Duplicate phone" });
+          } else {
+            seen.add(v.phone);
+            valid.push(v);
+          }
+        }
+        return { inserted: valid.length, duplicates, invalid, errors, valid };
+      }
+      const freshLead = (
+        v,
+        origin = "import",
+        consent = "unknown",
+        evidence = "",
+        at = now(),
+      ) => ({
+        ...v,
+        origin,
+        consent,
+        consent_evidence: evidence,
+        created_at: at,
+        updated_at: now(),
+        owner_id: null,
+        status: "Untouched",
+        version: 1,
+        assignment_id: null,
+        assigned_at: null,
+        follow_up: null,
+        last_worked: null,
+        archive_reason: "",
+        archived_at: null,
+        temperature: "",
+        reason: "",
+        review: 0,
+        enrollment_ref: "",
+        enrollment_date: null,
+      });
+      async function insertLead(actor, ...args) {
+        const l = freshLead(...args);
+        l.id = await insert(leadsC, l);
+        await addEvent({
+          leadId: l.id,
+          actor,
+          kind: l.origin === "inbound" ? "inbound" : "imported",
+          next: "Untouched",
+        });
+        return l;
+      }
+      async function importRows(actor, rows, auto = false) {
+        admin(actor);
+        const p = await preview(actor, rows);
+        let routed = 0;
+        for (const v of p.valid) {
+          const l = await insertLead(actor, v);
+          if (auto && (await routeOne(actor, l))) routed++;
+          else if (!auto)
+            await notifyAdmins(
+              "unassigned",
+              l.id,
+              "Lead awaiting assignment: " + l.name,
+              l.id,
+            );
+        }
+        const result = {
+          inserted: p.inserted,
+          duplicates: p.duplicates,
+          invalid: p.invalid,
+          errors: p.errors,
+          routed,
+        };
+        const batchId = await insert(importsC, {
+          actor_id: actor.id,
+          created_at: now(),
+          result,
+        });
+        return { ...result, batchId };
+      }
+      async function inbound(actor, input) {
+        admin(actor);
+        const v = validateRow(input);
+        if (!v) fail("Valid name and phone required");
+        const external = clean(input.externalId, 200) || null,
+          consent = ["opt-in", "opt-out"].includes(input.consent)
+            ? input.consent
+            : "unknown",
+          evidence =
+            consent === "unknown"
+              ? ""
+              : required(input.evidence, "Consent evidence", 1000);
+        const at = input.at ? dateTime(input.at) : now();
+        if (external) {
+          const previous = await one(enqC, { external_id: external });
+          if (previous) return { leadId: previous.lead_id, duplicate: true };
+        }
+        let l = await one(leadsC, { phone: v.phone }),
+          repeat = !!l;
+        if (!l)
+          l = await insertLead(actor, v, "inbound", consent, evidence, at);
+        else if (consent === "opt-out") await suppress(l, actor, evidence); // explicit opt-out is always honored; repeat enquiries never silently opt in
+        const q = await insert(enqC, {
+          lead_id: l.id,
+          external_id: external,
+          course: v.course,
+          source: v.source,
+          campaign: v.campaign,
+          at,
+          consent,
+          evidence,
+        });
+        await addEvent({
+          leadId: l.id,
+          assignmentId: l.assignment_id,
+          actor,
+          kind: repeat ? "repeat enquiry" : "enquiry",
+          note: v.course + " · " + v.source,
+          metadata: { enquiryId: q, at, campaign: v.campaign },
+        });
+        if (repeat) {
+          await updateLead(l.id, { review: 1 });
+          await notifyAdmins(
+            "repeat enquiry",
+            q,
+            "Repeat enquiry: " + l.name,
+            l.id,
+          );
+        } else if (input.autoAssign !== false) await routeOne(actor, l);
+        return { leadId: l.id, repeat, duplicate: false };
+      }
+      async function assign(actor, ids, ownerId, reason) {
+        admin(actor);
+        if (
+          !Array.isArray(ids) ||
+          !ids.length ||
+          ids.length > 5000 ||
+          ids.some((x) => !Number.isSafeInteger(x))
+        )
+          fail("Select 1–5,000 valid leads");
+        const owner = await one(usersC, { id: Number(ownerId) });
+        if (!eligible(owner)) fail("Select an active available employee");
+        reason = clean(reason, 2000);
+        let assigned = 0,
+          skipped = 0;
+        for (const id of new Set(ids)) {
+          const l = await one(leadsC, { id });
+          if (!l) fail("Lead not found", 404);
+          if (
+            l.owner_id === owner.id ||
+            l.archived_at ||
+            ["Enrolled", "Converted"].includes(l.status) ||
+            l.consent === "opt-out"
+          ) {
+            skipped++;
+            continue;
+          }
+          if ((l.owner_id || l.status === "Not Workable") && !reason)
+            fail("A transfer reason is required");
+          if (await assignOne(actor, l, owner, reason)) assigned++;
+        }
+        return { assigned, skipped };
+      }
+      async function autoAssign(actor, ids) {
+        admin(actor);
+        if (
+          !Array.isArray(ids) ||
+          !ids.length ||
+          ids.length > 5000 ||
+          ids.some((x) => !Number.isSafeInteger(x))
+        )
+          fail("Select valid leads");
+        let assigned = 0;
+        for (const id of new Set(ids)) {
+          const l = await access(actor, id);
+          if (await routeOne(actor, l)) assigned++;
+        }
+        return { assigned, skipped: new Set(ids).size - assigned };
+      }
+      async function suppress(l, actor, evidence) {
+        await updateLead(l.id, {
+          consent: "opt-out",
+          consent_evidence: evidence,
+          updated_at: now(),
+        });
+        await stopPending({ lead_id: l.id });
+        await addEvent({
+          leadId: l.id,
+          assignmentId: l.assignment_id,
+          actor,
+          kind: "consent",
+          note: "Opt-out: " + evidence,
+        });
+      }
+      async function edit(actor, id, input) {
+        const l = await access(actor, id);
+        checkVersion(l, input);
+        if (l.archived_at) fail("Restore archived lead first");
+        if (input.consent === "opt-out") {
+          await suppress(
+            l,
+            actor,
+            required(input.evidence, "Consent evidence", 1000),
+          );
+          return await access(actor, id);
+        }
+        admin(actor);
+        const v = validateRow({ ...l, ...input });
+        if (!v) fail("Valid name, phone and email required");
+        if (await one(leadsC, { phone: v.phone, id: { $ne: id } }))
+          fail("Phone already exists", 409);
+        const consent = input.consent ?? l.consent;
+        if (!["unknown", "opt-in", "opt-out"].includes(consent))
+          fail("Invalid consent");
+        if (l.consent === "opt-out" && consent === "unknown")
+          fail("Document renewed opt-in to clear opt-out");
+        const evidence =
+          consent !== l.consent
+            ? required(input.evidence, "Consent evidence", 1000)
+            : l.consent_evidence;
+        await updateLead(id, {
+          ...v,
+          consent,
+          consent_evidence: evidence,
+          updated_at: now(),
+        });
+        await addEvent({
+          leadId: id,
+          assignmentId: l.assignment_id,
+          actor,
+          kind: "edited",
+          note: "Contact details updated",
+          metadata: {
+            before: {
+              name: l.name,
+              phone: l.phone,
+              email: l.email,
+              course: l.course,
+              source: l.source,
+              consent: l.consent,
+            },
+            after: { ...v, consent },
+          },
+        });
+        return await access(actor, id);
+      }
+      async function work(actor, id, input) {
+        const l = await access(actor, id);
+        if (actor.role !== "agent" || l.owner_id !== actor.id)
+          fail("Only current employee can log work", 403);
+        if (l.archived_at || ["Enrolled", "Converted"].includes(l.status))
+          fail("Lead is closed; ask admin for review");
+        const requestId = required(input.requestId, "Request ID", 100);
+        const old = await one(eventsC, {
+          actor_id: actor.id,
+          request_id: requestId,
+        });
+        if (old) {
+          if (old.lead_id !== id || old.assignment_id !== l.assignment_id)
+            fail("Request ID already used", 409);
+          return l;
+        }
+        checkVersion(l, input);
+        const status = input.status,
+          note = required(input.note, "Remarks", 2000),
+          outcome = clean(input.outcome, 50);
+        if (
+          !statuses.includes(status) ||
+          ["Untouched", "Converted"].includes(status) ||
+          !outcomes.includes(outcome)
+        )
+          fail("Select a valid status and call outcome");
+        const direction = input.direction || "outbound";
+        if (!["inbound", "outbound"].includes(direction))
+          fail("Invalid direction");
+        if (direction === "outbound" && l.consent === "opt-out")
+          fail("Lead opted out of outreach", 403);
+        const temperature =
+            status === "Interested" ? input.temperature || "" : "",
+          reason = ["Not Interested", "Not Workable"].includes(status)
+            ? input.reason || ""
+            : "";
+        if (status === "Interested" && !temperatures.includes(temperature))
+          fail("Select interest temperature");
+        if (status === "Not Interested" && !lossReasons.includes(reason))
+          fail("Select loss reason");
+        if (status === "Not Workable" && !eligibilityReasons.includes(reason))
+          fail("Select eligibility reason");
+        if (
+          ["Interested", "Enrolled", "Not Interested"].includes(status) &&
+          outcome !== "Connected" &&
+          status !== l.status
+        )
+          fail("Log a connected conversation for this status");
+        const follow = input.followUp ? dateTime(input.followUp) : null;
+        if (status === "Call Back" && !follow)
+          fail("Call Back requires a follow-up date and time");
+        const enrollmentRef =
+          status === "Enrolled"
+            ? required(input.enrollmentRef, "Enrollment reference")
+            : "";
+        const enrollmentDate =
+          status === "Enrolled" ? input.enrollmentDate : null;
+        if (status === "Enrolled" && (!dateOnly(enrollmentDate) || !l.course))
+          fail("Enrollment requires course and date");
+        const duration =
+          input.duration === "" || input.duration == null
+            ? null
+            : Number(input.duration);
+        if (
+          duration !== null &&
+          (!Number.isInteger(duration) || duration < 0 || duration > 86400)
+        )
+          fail("Invalid duration");
+        const prior = await count(eventsC, {
+          lead_id: id,
+          assignment_id: l.assignment_id,
+          kind: "call",
+          outcome: { $ne: "Connected" },
+        });
+        const threshold = await settingGet("retry_threshold", 3),
+          review = Number(
+            status === "Not Workable" ||
+              (outcome !== "Connected" && prior + 1 >= threshold),
+          );
+        const at = now();
+        await updateLead(id, {
+          status,
+          temperature,
+          reason,
+          follow_up: follow,
+          updated_at: at,
+          last_worked: at,
+          review,
+          enrollment_ref: enrollmentRef,
+          enrollment_date: enrollmentDate,
+        });
+        const eid = await addEvent({
+          leadId: id,
+          assignmentId: l.assignment_id,
+          actor,
+          kind: "call",
+          prev: l.status,
+          next: status,
+          from: l.owner_id,
+          to: l.owner_id,
+          note,
+          follow,
+          at,
+          outcome,
+          direction,
+          channel: "phone",
+          duration,
+          requestId,
+          campaignId: await attribution(id, input.campaignId),
+          metadata: {
+            temperature,
+            reason,
+            previousFollowUp: l.follow_up,
+            enrollmentRef,
+            enrollmentDate,
+          },
+        });
+        if (review)
+          await notifyAdmins("review", eid, "Review requested: " + l.name, id);
+        return await access(actor, id);
+      }
+      async function archive(actor, id, input, restore = false) {
+        admin(actor);
+        const l = await access(actor, id);
+        checkVersion(l, input);
+        const reason = required(input.reason, "Reason", 2000);
+        if (restore ? !l.archived_at : l.archived_at)
+          fail("Lead already in requested state");
+        const at = now();
+        if (!restore) await stopPending({ lead_id: id });
+        await updateLead(id, {
+          archived_at: restore ? null : at,
+          archive_reason: restore ? "" : reason,
+          updated_at: at,
+        });
+        await addEvent({
+          leadId: id,
+          assignmentId: l.assignment_id,
+          actor,
+          kind: restore ? "restored" : "archived",
+          note: reason,
+        });
+        return await access(actor, id);
+      }
+      async function reviewLead(actor, id, input) {
+        admin(actor);
+        const l = await access(actor, id);
+        checkVersion(l, input);
+        const note = required(input.note, "Review note", 2000);
+        if (l.archived_at) fail("Restore lead first");
+        let status = l.status,
+          ref = l.enrollment_ref,
+          dt = l.enrollment_date;
+        if (input.confirmEnrollment) {
+          if (
+            l.status !== "Converted" ||
+            !l.course ||
+            !dateOnly(input.enrollmentDate)
+          )
+            fail(
+              "Only a legacy conversion with course and valid date can be verified",
+            );
+          status = "Enrolled";
+          ref = required(input.enrollmentRef, "Enrollment reference");
+          dt = input.enrollmentDate;
+        }
+        await updateLead(id, {
+          review: 0,
+          status,
+          enrollment_ref: ref,
+          enrollment_date: dt,
+          updated_at: now(),
+        });
+        await addEvent({
+          leadId: id,
+          assignmentId: l.assignment_id,
+          actor,
+          kind: "reviewed",
+          prev: l.status,
+          next: status,
+          note,
+          metadata: { ref, dt },
+        });
+        return await access(actor, id);
+      }
+      async function communicate(actor, id, input) {
+        const l = await access(actor, id);
+        checkVersion(l, input);
+        if (l.archived_at) fail("Archived lead");
+        const direction = input.direction || "outbound",
+          channel = input.channel;
+        if (
+          !["email", "whatsapp"].includes(channel) ||
+          !["outbound", "inbound"].includes(direction)
+        )
+          fail("Invalid communication");
+        if (direction === "outbound" && l.consent === "opt-out")
+          fail("Lead opted out", 403);
+        const note = required(input.note, "Communication note", 2000);
+        await addEvent({
+          leadId: id,
+          assignmentId: l.assignment_id,
+          actor,
+          kind: "communication",
+          channel,
+          direction,
+          outcome: "Manual logged",
+          note,
+          campaignId: await attribution(id, input.campaignId),
+          at: now(),
+        });
+        await updateLead(id, { last_worked: now(), updated_at: now() });
+        return await access(actor, id);
+      }
+      const workKinds = ["call", "worked", "communication"];
+      const activityKinds = [
+        ...workKinds,
+        "consent",
+        "edited",
+        "reviewed",
+        "archived",
+        "restored",
+      ];
+      const range = (start, end) => {
+        const [$gte, $lt] = dates(start, end);
+        return { $gte, $lt };
+      };
+      function group(rows, key) {
+        const map = new Map();
+        for (const row of rows) {
+          const k = key(row);
+          if (!map.has(k)) map.set(k, []);
+          map.get(k).push(row);
+        }
+        return map;
+      }
+      async function enrich(rows) {
+        if (!rows.length) return [];
+        const lead_id = { $in: rows.map((l) => l.id) };
+        const owners = new Map(
+          (
+            await many(
+              usersC,
+              { id: { $in: rows.map((l) => l.owner_id) } },
+              { id: 1 },
+              0,
+              { name: 1, id: 1, active: 1 },
+            )
+          ).map((u) => [u.id, u]),
+        );
+        const calls = group(
+          await many(eventsC, { lead_id, kind: "call" }, { id: -1 }, 0, {
+            lead_id: 1,
+            assignment_id: 1,
+            outcome: 1,
+          }),
+          (e) => e.lead_id,
+        );
+        const enquiries = group(
+          await many(enqC, { lead_id }, { id: 1 }, 0, { lead_id: 1 }),
+          (e) => e.lead_id,
+        );
+        return rows.map((l) => {
+          const owner = owners.get(l.owner_id),
+            all = calls.get(l.id) || [],
+            current = all.filter((e) => e.assignment_id === l.assignment_id);
+          return {
+            ...l,
+            owner_name: owner?.name ?? null,
+            owner_active: owner?.active ?? null,
+            current_attempts: current.length,
+            lifetime_attempts: all.length,
+            last_outcome: all[0]?.outcome || "",
+            enquiry_count: enquiries.get(l.id)?.length || 0,
+          };
+        });
+      }
+      async function filter(actor, q) {
+        if (bool(q.archive) || bool(q.handoff)) admin(actor);
+        const match = { archived_at: bool(q.archive) ? { $ne: null } : null };
+        if (actor.role !== "admin") match.owner_id = actor.id;
+        else if (q.owner)
+          match.owner_id = q.owner === "unassigned" ? null : Number(q.owner);
+        for (const k of [
+          "status",
+          "temperature",
+          "reason",
+          "course",
+          "source",
+          "origin",
+          "consent",
+        ])
+          if (q[k]) match[k] = clean(q[k], 200);
+        const and = [match];
+        if (q.search) {
+          const regex = new RegExp(RegExp.escape(clean(q.search, 100)), "i");
+          and.push({
+            $or: ["name", "phone", "email", "course", "source"].map((k) => ({
+              [k]: regex,
+            })),
+          });
+        }
+        if (bool(q.review))
+          and.push({ $or: [{ review: 1 }, { status: "Converted" }] });
+        if (bool(q.handoff))
+          and.push({
+            owner_id: {
+              $in: [null, ...(await distinct(usersC, "id", { active: 0 }))],
+            },
+          });
+        if (q.start || q.end)
+          match.id = {
+            $in: await distinct(
+              eventsC,
+              "lead_id",
+              periodQuery(actor, q.start, q.end),
+            ),
+          };
+        for (const [key, col] of [
+          ["created", "created_at"],
+          ["assigned", "assigned_at"],
+          ["callback", "follow_up"],
+          ["worked", "last_worked"],
+        ])
+          if (q[key + "Start"] || q[key + "End"])
+            match[col] = range(q[key + "Start"], q[key + "End"]);
+        if (q.due) {
+          const today = day(),
+            tomorrow = new Date(Date.parse(today) + 86400000)
+              .toISOString()
+              .slice(0, 10);
+          const due = {
+            today: range(today, today),
+            tomorrow: range(tomorrow, tomorrow),
+            overdue: { $lt: now() },
+            upcoming: { $gte: range(today, today).$lt },
+          };
+          if (!Object.hasOwn(due, q.due)) fail("Invalid due filter");
+          and.push({ follow_up: due[q.due] });
+        }
+        const pipeline = [{ $match: { $and: and } }];
+        if (bool(q.repeat))
+          pipeline.push(
+            {
+              $lookup: {
+                from: "enquiries",
+                localField: "id",
+                foreignField: "lead_id",
+                pipeline: [{ $limit: 2 }, { $project: { _id: 1 } }],
+                as: "repeatRows",
+              },
+            },
+            { $match: { "repeatRows.1": { $exists: true } } },
+            { $unset: "repeatRows" },
+          );
+        if (q.outcome || q.attempts !== undefined) {
+          pipeline.push({
+            $lookup: {
+              from: "events",
+              localField: "assignment_id",
+              foreignField: "assignment_id",
+              pipeline: [
+                { $match: { kind: "call" } },
+                { $project: { outcome: 1 } },
+              ],
+              as: "calls",
+            },
+          });
+          if (q.outcome)
+            pipeline.push({ $match: { "calls.outcome": clean(q.outcome) } });
+        }
+        for (const [k, expr] of [
+          ["attempts", { $size: "$calls" }],
+          [
+            "age",
+            {
+              $divide: [
+                { $subtract: ["$$NOW", { $toDate: "$created_at" }] },
+                86400000,
+              ],
+            },
+          ],
+        ])
+          if (q[k] !== undefined && q[k] !== "") {
+            const n = Number(q[k]),
+              op = new Map([
+                ["eq", "$eq"],
+                ["lt", "$lt"],
+                ["gt", "$gt"],
+              ]).get(q[k + "Op"] || "eq");
+            if (!op || !Number.isSafeInteger(n) || n < 0)
+              fail("Invalid comparator");
+            pipeline.push({ $match: { $expr: { [op]: [expr, n] } } });
+          }
+        return [...pipeline, { $unset: "calls" }];
+      }
+      async function list(actor, q = {}) {
+        const limit = Math.min(
+            Math.max(Math.floor(Number(q.limit) || 50), 1),
+            200,
+          ),
+          page = Math.min(100000, Math.max(1, Math.floor(Number(q.page) || 1)));
+        const [result] = await leadsC
+          .aggregate(
+            [
+              ...(await filter(actor, q)),
+              {
+                $facet: {
+                  total: [{ $count: "n" }],
+                  items: [
+                    { $sort: { updated_at: -1, id: -1 } },
+                    { $skip: (page - 1) * limit },
+                    { $limit: limit },
+                  ],
+                },
+              },
+            ],
+            opts,
+          )
+          .toArray();
+        return {
+          total: result.total[0]?.n || 0,
+          items: await enrich(result.items),
+        };
+      }
+      async function detail(actor, id) {
+        const lead = await access(actor, id),
+          full = actor.role === "admin",
+          names = new Map(
+            (await many(usersC, {}, { id: 1 }, 0, { id: 1, name: 1 })).map(
+              (u) => [u.id, u.name],
+            ),
+          );
+        const history = await many(
+          eventsC,
+          {
+            lead_id: id,
+            ...(full ? {} : { assignment_id: lead.assignment_id }),
+          },
+          { id: -1 },
+        );
+        for (const e of history)
+          Object.assign(e, {
+            actor_name: names.get(e.actor_id),
+            from_name: names.get(e.from_owner),
+            to_name: names.get(e.to_owner),
+          });
+        const assignments = full
+          ? await many(assignC, { lead_id: id }, { id: -1 })
+          : [];
+        for (const a of assignments)
+          Object.assign(a, {
+            owner_name: names.get(a.owner_id),
+            assigned_by: names.get(a.by_id),
+          });
+        return {
+          lead,
+          history,
+          assignments,
+          linkedCampaigns: await linkedCampaigns(id),
+          enquiries: full ? await many(enqC, { lead_id: id }, { id: -1 }) : [],
+        };
+      }
+      async function summary(actor) {
+        return leadsC
+          .aggregate(
+            [
+              ...(await filter(actor, {})),
+              { $group: { _id: "$status", count: { $sum: 1 } } },
+              { $project: { status: "$_id", count: 1, _id: 0 } },
+            ],
+            opts,
+          )
+          .toArray();
+      }
+
+      function periodQuery(actor, start, end) {
+        return {
+          kind: { $in: workKinds },
+          at: range(start, end),
+          ...(actor.role === "admin" ? {} : { actor_id: actor.id }),
+        };
+      }
+      function stats(events) {
+        const unique = (rows) => new Set(rows.map((e) => e.lead_id)).size,
+          calls = events.filter((e) => e.kind === "call");
+        return {
+          activities: events.length,
+          worked: unique(events.filter((e) => workKinds.includes(e.kind))),
+          calls: calls.length,
+          legacy_updates: events.filter((e) => e.kind === "worked").length,
+          interested: unique(
+            calls.filter((e) => e.new_status === "Interested"),
+          ),
+          enrolled: unique(calls.filter((e) => e.new_status === "Enrolled")),
+        };
+      }
+      async function report(actor, start, end) {
+        const dates = range(start, end),
+          rows = [];
+        for (const { id, name } of await many(
+          usersC,
+          {
+            role: "agent",
+            ...(actor.role === "admin" ? {} : { id: actor.id }),
+          },
+          { name: 1 },
+        )) {
+          const { calls, worked, legacy_updates, interested, enrolled } = stats(
+            await many(eventsC, {
+              ...periodQuery(actor, start, end),
+              actor_id: id,
+            }),
+          );
+          rows.push({
+            id,
+            name,
+            worked,
+            attempts: calls,
+            legacy_updates,
+            interested,
+            enrolled,
+            received: await count(assignC, { owner_id: id, start_at: dates }),
+            transferred_out: await count(assignC, {
+              owner_id: id,
+              end_at: dates,
+            }),
+            untouched_now: await count(leadsC, {
+              owner_id: id,
+              archived_at: null,
+              status: "Untouched",
+            }),
+          });
+        }
+        return rows;
+      }
+      async function metrics(actor, start, end) {
+        const { worked, calls, enrolled } = stats(
+          await many(eventsC, periodQuery(actor, start, end)),
+        );
+        return { worked, attempts: calls, enrolled };
+      }
+      async function dailyReport(actor, start, end) {
+        const names = new Map((await many(usersC)).map((u) => [u.id, u.name])),
+          rows = [];
+        for (const [day, events] of group(
+          await many(eventsC, periodQuery(actor, start, end)),
+          (e) =>
+            new Date(Date.parse(e.at) + 19800000).toISOString().slice(0, 10),
+        )) {
+          for (const [id, items] of group(events, (e) => e.actor_id)) {
+            const { worked, calls, legacy_updates } = stats(items);
+            rows.push({
+              day,
+              name: names.get(id),
+              worked,
+              attempts: calls,
+              legacy_updates,
+            });
+          }
+        }
+        return rows.sort(
+          (a, b) => b.day.localeCompare(a.day) || a.name.localeCompare(b.name),
+        );
+      }
+      async function users(actor, query = {}) {
+        admin(actor);
+        return many(usersC, query, { name: 1, id: 1 }, 0, {
+          password: 0,
+          _id: 0,
+        });
+      }
+      async function activities(query, limit, skip = 0) {
+        return eventsC
+          .aggregate(
+            [
+              { $match: { ...query, kind: { $in: activityKinds } } },
+              { $sort: { at: -1, id: -1 } },
+              { $skip: skip },
+              { $limit: limit },
+              {
+                $lookup: {
+                  from: "leads",
+                  localField: "lead_id",
+                  foreignField: "id",
+                  as: "lead",
+                },
+              },
+              {
+                $project: {
+                  _id: 0,
+                  id: 1,
+                  at: 1,
+                  kind: 1,
+                  lead_id: 1,
+                  lead_name: { $first: "$lead.name" },
+                  previous_status: 1,
+                  new_status: 1,
+                  outcome: 1,
+                  direction: 1,
+                  channel: 1,
+                  note: 1,
+                  follow_up: 1,
+                },
+              },
+            ],
+            opts,
+          )
+          .toArray();
+      }
+      async function teamPerformance(actor, employeeId = null) {
+        admin(actor);
+        if (
+          employeeId !== null &&
+          (!Number.isSafeInteger(employeeId) || employeeId < 1)
+        )
+          fail("Invalid employee ID");
+        const rows = await users(
+          actor,
+          employeeId === null ? {} : { id: employeeId },
+        );
+        for (const u of rows) {
+          const leads = await many(
+            leadsC,
+            { owner_id: u.id, archived_at: null },
+            { id: 1 },
+            0,
+            { status: 1, temperature: 1 },
+          );
+          u.assigned_now = leads.length;
+          for (const [i, k] of [
+            "untouched",
+            "contacting",
+            "callback",
+            "interested",
+            "not_interested",
+            "not_workable",
+            "enrolled",
+            "converted",
+          ].entries())
+            u[k + "_now"] = leads.filter(
+              (l) => l.status === statuses[i],
+            ).length;
+          for (const [i, k] of ["hot", "cold", "future"].entries())
+            u[k + "_now"] = leads.filter(
+              (l) =>
+                l.status === "Interested" && l.temperature === temperatures[i],
+            ).length;
+          u.last_activity =
+            (await activities({ actor_id: u.id }, 1))[0] || null;
+        }
+        return rows;
+      }
+      async function employeeActivity(actor, id, q = {}) {
+        admin(actor);
+        const member = (await teamPerformance(actor, id))[0];
+        if (!member) fail("Employee not found", 404);
+        const start = q.start ?? day(),
+          end = q.end ?? day(),
+          [s, e] = dates(start, end);
+        const page = Number(q.page ?? 1),
+          limit = Number(q.limit ?? 20);
+        if (
+          !Number.isSafeInteger(page) ||
+          page < 1 ||
+          page > 100000 ||
+          !Number.isSafeInteger(limit) ||
+          limit < 1 ||
+          limit > 100
+        )
+          fail("Invalid activity pagination");
+        const query = { actor_id: id, at: { $gte: s, $lt: e } },
+          period = stats(
+            await many(eventsC, { ...query, kind: { $in: activityKinds } }),
+          ),
+          activity = await activities(query, limit, (page - 1) * limit);
+        return {
+          member,
+          start,
+          end,
+          period,
+          activity,
+          page,
+          limit,
+          total: period.activities,
+        };
+      }
+      async function settings(actor, input) {
+        admin(actor);
+        if (input) {
+          const threshold = Number(input.retryThreshold);
+          if (!Number.isInteger(threshold) || threshold < 1 || threshold > 20)
+            fail("Retry threshold 1–20 required");
+          await settingSet("retry_threshold", threshold);
+          await settingSet(
+            "email_notifications",
+            bool(input.emailNotifications),
+          );
+        }
+        return {
+          retryThreshold: await settingGet("retry_threshold", 3),
+          emailNotifications: await settingGet("email_notifications", false),
+          rules: await many(rulesC),
+        };
+      }
+      async function routing(actor, input) {
+        admin(actor);
+        const team = required(input.team, "Team", 100),
+          course = clean(input.course, 200),
+          source = clean(input.source, 200),
+          enabled = Number(bool(input.enabled));
+        if (input.id) {
+          if (
+            !(await change(rulesC, Number(input.id), {
+              team,
+              course,
+              source,
+              enabled,
+            }))
+          )
+            fail("Rule not found", 404);
+        } else
+          await insert(rulesC, { team, course, source, enabled, cursor: 0 });
+        return settings(actor);
+      }
+      async function notifications(actor) {
+        if (actor.role === "admin")
+          for (const l of await many(
+            leadsC,
+            {
+              archived_at: null,
+              status: "Untouched",
+              created_at: {
+                $lte: new Date(Date.now() - 86400000).toISOString(),
+              },
+            },
+            { created_at: 1 },
+            100,
+          ))
+            await notify(
+              actor.id,
+              "ageing",
+              l.id + ":" + day(),
+              "Untouched lead older than 24 hours: " + l.name,
+              l.id,
+            );
+        for (const l of await many(leadsC, {
+          archived_at: null,
+          owner_id: actor.id,
+          follow_up: { $lte: now() },
+        }))
+          await notify(
+            actor.id,
+            "callback",
+            l.id + ":" + l.follow_up,
+            "Callback due: " + l.name,
+            l.id,
+          );
+        return many(notesC, { user_id: actor.id }, { id: -1 }, 100);
+      }
+      async function stopPending(query) {
+        const pending = { ...query, status: { $in: ["Queued", "Failed"] } };
+        await recipC.updateMany(
+          pending,
+          { $set: { status: "Suppressed", updated_at: now() } },
+          opts,
+        );
+        await outboxC.updateMany(
+          pending,
+          { $set: { status: "Suppressed" } },
+          opts,
+        );
+      }
+      async function campaignAudience(actor, segment, channel, kind) {
+        admin(actor);
+        const leads = await leadsC
+          .aggregate(await filter(actor, segment), opts)
+          .toArray();
+        const seen = new Set(),
+          eligible = [];
+        for (const l of leads) {
+          if (
+            l.consent !== "opt-in" ||
+            !l.consent_evidence ||
+            l.archived_at ||
+            l.status === "Not Workable" ||
+            l.status === "Converted" ||
+            (kind === "Student welcome" && l.status !== "Enrolled") ||
+            (kind === "Prospect follow-up" &&
+              !["Interested", "Call Back"].includes(l.status))
+          )
+            continue;
+          const dest = channel === "email" ? l.email.toLowerCase() : l.phone;
+          if (!dest || seen.has(dest)) continue;
+          seen.add(dest);
+          eligible.push(l);
+        }
+        return {
+          audience: leads.length,
+          eligible: eligible.length,
+          excluded: leads.length - eligible.length,
+          leads: eligible,
+        };
+      }
+      async function campaignPreview(actor, input) {
+        const { leads, ...r } = await campaignAudience(
+          actor,
+          input.segment || {},
+          input.channel,
+          input.kind,
+        );
+        return r;
+      }
+      async function createCampaign(actor, input) {
+        admin(actor);
+        const name = required(input.name, "Campaign name"),
+          template = required(input.template, "Message", 3000),
+          channel = input.channel,
+          kind = input.kind || "Campaign",
+          schedule = dateTime(input.scheduledAt),
+          max = Number(input.maxRecipients);
+        if (
+          !["email", "whatsapp"].includes(channel) ||
+          ![
+            "Campaign",
+            "Student welcome",
+            "Prospect follow-up",
+            "Reminder",
+          ].includes(kind) ||
+          !Number.isInteger(max) ||
+          max < 1 ||
+          max > 5000
+        )
+          fail("Choose channel, journey and recipient cap");
+        const segment = {};
+        for (const k of [
+          "course",
+          "source",
+          "temperature",
+          "status",
+          "createdStart",
+          "createdEnd",
+          "workedStart",
+          "workedEnd",
+        ])
+          if (input.segment?.[k]) segment[k] = clean(input.segment[k], 200);
+        await campaignAudience(actor, segment, channel, kind);
+        const followup = clean(input.followupTemplate, 3000),
+          delay = Number(input.followupHours || 24);
+        if (followup && (!Number.isInteger(delay) || delay < 24 || delay > 720))
+          fail("Follow-up delay must be 24–720 hours");
+        const id = await insert(campC, {
+          name,
+          channel,
+          template,
+          segment: JSON.stringify(segment),
+          kind,
+          scheduled_at: schedule,
+          max_recipients: max,
+          created_by: actor.id,
+          created_at: now(),
+          status: "Draft",
+        });
+        if (followup)
+          await followC.insertOne(
+            { campaign_id: id, template: followup, delay_hours: delay },
+            opts,
+          );
+        return await one(campC, { id });
+      }
+      async function approveCampaign(actor, id) {
+        admin(actor);
+        const c = await one(campC, { id });
+        if (!c || c.status !== "Draft")
+          fail("Only draft campaigns can be approved");
+        const a = await campaignAudience(
+          actor,
+          JSON.parse(c.segment),
+          c.channel,
+          c.kind,
+        );
+        if (!a.eligible) fail("No eligible consenting recipients");
+        if (a.eligible > c.max_recipients)
+          fail("Audience exceeds approved cap; narrow segment");
+        for (const l of a.leads) {
+          const rid = await insert(recipC, {
+            campaign_id: id,
+            lead_id: l.id,
+            updated_at: now(),
+            status: "Queued",
+          });
+          await queue({
+            kind: "campaign",
+            recipient: c.channel === "email" ? l.email : l.phone,
+            channel: c.channel,
+            body: render(c.template, l),
+            lead_id: l.id,
+            campaign_id: id,
+            recipient_id: rid,
+            next_at: c.scheduled_at,
+            dedupe: "campaign:" + id + ":" + l.id,
+          });
+        }
+        await change(campC, id, {
+          status: "Approved",
+          approved_by: actor.id,
+          approved_at: now(),
+        });
+        return { queued: a.eligible };
+      }
+      const render = (template, l) =>
+        template
+          .replaceAll("{{name}}", l.name)
+          .replaceAll("{{course}}", l.course);
+      async function cancelCampaign(actor, id) {
+        admin(actor);
+        if (
+          !(
+            await campC.updateOne(
+              { id, status: { $in: ["Draft", "Approved"] } },
+              { $set: { status: "Cancelled" } },
+              opts,
+            )
+          ).matchedCount
+        )
+          fail("Campaign not cancellable");
+        await stopPending({ campaign_id: id });
+        return { ok: true };
+      }
+      async function campaigns(actor) {
+        admin(actor);
+        const rows = await many(campC, {}, { id: -1 });
+        for (const c of rows) {
+          const q = { campaign_id: c.id },
+            jobs = await many(outboxC, q),
+            events = await many(eventsC, q),
+            ids = await distinct(recipC, "lead_id", q);
+          c.audience = ids.length;
+          for (const status of [
+            "Queued",
+            "Sent",
+            "Delivered",
+            "Failed",
+            "Suppressed",
+            "Confirmed",
+          ])
+            c[status.toLowerCase()] = new Set(
+              jobs
+                .filter((o) =>
+                  status === "Confirmed"
+                    ? ["Sent", "Delivered"].includes(o.status)
+                    : o.status === status,
+                )
+                .map((o) => o.recipient_id),
+            ).size;
+          c.replies = new Set(
+            events
+              .filter(
+                (e) => e.kind === "communication" && e.direction === "inbound",
+              )
+              .map((e) => e.lead_id),
+          ).size;
+          const { interested, enrolled } = stats(events);
+          Object.assign(c, {
+            interested,
+            enrolled,
+            opted_out: await count(leadsC, {
+              id: { $in: ids },
+              consent: "opt-out",
+            }),
+          });
+        }
+        return rows;
+      }
+      async function campaignDetail(actor, id) {
+        admin(actor);
+        const campaign = await one(campC, { id });
+        if (!campaign) fail("Campaign not found", 404);
+        const recipients = await many(recipC, { campaign_id: id });
+        const leads = new Map(
+          (
+            await many(leadsC, {
+              id: { $in: recipients.map((r) => r.lead_id) },
+            })
+          ).map((l) => [l.id, l]),
+        );
+        for (const r of recipients) {
+          const l = leads.get(r.lead_id);
+          r.name = l.name;
+          r.lead_status = l.status;
+        }
+        return {
+          campaign,
+          recipients,
+          followup: await one(followC, { campaign_id: id }),
+        };
+      }
+      async function claimOutbox() {
+        const o = await one(
+          outboxC,
+          {
+            status: { $in: ["Queued", "Failed"] },
+            attempts: { $lt: 3 },
+            next_at: { $lte: now() },
+          },
+          { sort: { id: 1 } },
+        );
+        if (!o) return null;
+        if (o.lead_id) {
+          const l = await one(leadsC, { id: o.lead_id }),
+            c = await one(campC, { id: o.campaign_id });
+          const goalReached =
+            o.step > 1 &&
+            ((c?.kind !== "Student welcome" && l?.status === "Enrolled") ||
+              (await one(eventsC, {
+                lead_id: o.lead_id,
+                campaign_id: o.campaign_id,
+                kind: "communication",
+                direction: "inbound",
+              })));
+          if (
+            !l ||
+            !c ||
+            goalReached ||
+            l.archived_at ||
+            l.consent !== "opt-in" ||
+            !l.consent_evidence ||
+            l.status === "Not Workable" ||
+            l.status === "Converted" ||
+            c.status !== "Approved" ||
+            (c.channel === "email" ? l.email : l.phone) !== o.recipient ||
+            (c.kind === "Prospect follow-up" &&
+              !["Interested", "Call Back"].includes(l.status)) ||
+            (c.kind === "Student welcome" && l.status !== "Enrolled")
+          ) {
+            await change(outboxC, o.id, { status: "Suppressed" });
+            await change(recipC, o.recipient_id, {
+              status: "Suppressed",
+              updated_at: now(),
+            });
+            return null;
+          }
+        } else if (!(await one(usersC, { email: o.recipient, active: 1 }))) {
+          await change(outboxC, o.id, { status: "Suppressed" });
+          return null;
+        }
+        await change(outboxC, o.id, {
+          status: "Sending",
+          attempts: o.attempts + 1,
+        });
+        return o;
+      }
+      async function finishOutbox(id, { status, ref = "", error = "" }) {
+        if (!["Sent", "Delivered", "Failed"].includes(status))
+          fail("Invalid provider status");
+        const o = await one(outboxC, { id, status: "Sending" });
+        if (!o) return;
+        await change(outboxC, id, {
+          status,
+          provider_ref: clean(ref, 200),
+          error: clean(error, 300),
+          next_at: new Date(Date.now() + 60000 * 2 ** o.attempts).toISOString(),
+          finished_at: now(),
+        });
+        if (!o.recipient_id) return;
+        await change(recipC, o.recipient_id, { status, updated_at: now() });
+        const c = await one(campC, { id: o.campaign_id }),
+          l = await one(leadsC, { id: o.lead_id });
+        await addEvent({
+          leadId: l.id,
+          assignmentId: l.assignment_id,
+          actor: { id: c.approved_by },
+          kind: "campaign communication",
+          channel: o.channel,
+          direction: "outbound",
+          outcome: status,
+          note: "Campaign: " + c.name,
+          campaignId: c.id,
+          metadata: { providerRef: ref, step: o.step },
+        });
+        const next = await one(followC, { campaign_id: c.id });
+        if (
+          next &&
+          o.step === 1 &&
+          ["Sent", "Delivered"].includes(status) &&
+          c.status === "Approved" &&
+          l.consent === "opt-in" &&
+          !l.archived_at
+        )
+          await queue({
+            kind: "campaign",
+            recipient: o.recipient,
+            channel: o.channel,
+            body: render(next.template, l),
+            lead_id: l.id,
+            campaign_id: c.id,
+            recipient_id: o.recipient_id,
+            next_at: new Date(
+              Date.now() + next.delay_hours * 3600000,
+            ).toISOString(),
+            dedupe: o.dedupe + ":step2",
+            step: 2,
+          });
+      }
+      async function recoverOutbox() {
+        const sending = { status: "Sending" };
+        await recipC.updateMany(
+          { id: { $in: await distinct(outboxC, "recipient_id", sending) } },
+          { $set: { status: "Failed", updated_at: now() } },
+          opts,
+        );
+        await outboxC.updateMany(
+          sending,
+          {
+            $set: {
+              status: "Failed",
+              attempts: 3,
+              error: "Interrupted send; verify with provider before any retry",
+            },
+          },
+          opts,
+        );
+      }
+      return {
+        hasUsers: async () => !!(await one(usersC, {})),
+        activeAdmin: () =>
+          one(
+            usersC,
+            { role: "admin", active: 1 },
+            { sort: { id: 1 }, projection: { id: 1, role: 1 } },
+          ),
+        outbox: () =>
+          many(outboxC, {}, { id: -1 }, 200, {
+            id: 1,
+            kind: 1,
+            channel: 1,
+            status: 1,
+            attempts: 1,
+            next_at: 1,
+            error: 1,
+            provider_ref: 1,
+            campaign_id: 1,
+          }),
+        readNotifications: async (actor) =>
+          (
+            await notesC.updateMany(
+              { user_id: actor.id, read_at: null },
+              { $set: { read_at: now() } },
+              opts,
+            )
+          ).modifiedCount,
+        users,
+        createUser,
+        updateUser,
+        login,
+        session,
+        logout,
+        preview,
+        importRows,
+        inbound,
+        assign,
+        autoAssign,
+        work,
+        edit,
+        archive,
+        reviewLead,
+        communicate,
+        list,
+        detail,
+        report,
+        dailyReport,
+        metrics,
+        settings,
+        routing,
+        notifications,
+        campaignPreview,
+        createCampaign,
+        approveCampaign,
+        cancelCampaign,
+        campaigns,
+        campaignDetail,
+        claimOutbox,
+        finishOutbox,
+        recoverOutbox,
+        summary,
+        teamPerformance,
+        employeeActivity,
+      };
+    }
+  } catch (e) {
+    await client.close();
+    throw e;
+  }
 }

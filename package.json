@@ -7,10 +7,14 @@
     "node": ">=24.0.0"
   },
   "scripts": {
-    "start": "node server.mjs",
-    "test": "node --test"
+    "start": "node --env-file-if-exists=.env server.mjs",
+    "dev": "node --env-file-if-exists=.env --watch server.mjs",
+    "test": "node --test",
+    "mongo": "node --env-file-if-exists=.env local-mongo.mjs",
+    "migrate": "node --env-file-if-exists=.env migrate.mjs"
   },
   "dependencies": {
-    "exceljs": "^4.4.0"
+    "exceljs": "^4.4.0",
+    "mongodb": "^7.10.1"
   }
 }

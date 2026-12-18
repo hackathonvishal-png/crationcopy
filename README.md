@@ -1,10 +1,12 @@
 # Leadflow CRM 2.0
 
-An original admissions and sales workspace for administrators and employees. Runs on Node.js 24 with a durable SQLite database. No subscription, cloud dialler, or third-party service is required for core lead management.
+An original admissions and sales workspace for administrators and employees. Runs on Node.js 24 with MongoDB. No subscription, cloud dialler, or third-party service is required for core lead management.
 
 ## Start locally
 
-Install Node.js 24+ and use the existing lockfile:
+Install Node.js 24+ and MongoDB Community Server. Run `npm ci`, then keep `npm run mongo` open in a separate terminal. This starts a loopback-only single-node replica set with persistent storage in data/mongodb. Set MONGOD_PATH if mongod is outside PATH. Use this unauthenticated setup only on a private development computer. For Atlas, set MONGODB_URI with your database name and skip the local launcher. Transactions require a replica set.
+
+For a fresh database, run the following in the application terminal. For an existing installation, complete the upgrade first.
 
 ```bash
 npm ci
@@ -26,9 +28,9 @@ Open http://localhost:3000. Initial credentials are used only to create the firs
 
 ## Upgrade an existing instance
 
-1. Stop the server and take a consistent backup of the SQLite database (including its WAL if needed), or use SQLite's online backup; verify that the backup can be opened and restored.
-2. Pull the new source and run `npm ci`. Set the same `DB_PATH` as before.
-3. Start the server. Additive schema migrations run in a transaction and do not rewrite immutable events or delete existing records.
+1. Stop the old server and back up SQLite including the WAL.
+2. Start MongoDB and run `npm run migrate` once before starting the application. Use `npm run migrate -- path/to/crm.sqlite` for a custom source. The importer opens SQLite read-only, requires empty CRM collections and skips sessions. Users must sign in again.
+3. Check the reported counts and run `npm start`.
 4. Review old `Converted` records in Review queue. An admin may verify a legacy conversion as Enrolled with a course, date, reference and review note. Old date-only callbacks retain the original date and are labelled time unspecified. Legacy `worked` events are visible separately from real logged calls.
 5. Verify user and lead counts, sample histories and permissions before admitting users. Rollback requires a **verified pre-upgrade backup**, and a plan for any activity after the upgrade.
 
@@ -53,7 +55,8 @@ Open http://localhost:3000. Initial credentials are used only to create the firs
 | Environment variable | Purpose |
 | --- | --- |
 | `PORT` / `HOST` | HTTP bind port/address (default 3000 / 0.0.0.0) |
-| `DB_PATH` | Durable writable database path (default data/crm.sqlite) |
+| `MONGODB_URI` | Defaults to mongodb://127.0.0.1:27017/leadflow_crm |
+| `MONGODB_DB` | Optional database name override |
 | `COOKIE_SECURE=true` | HTTPS-only cookies; enable in production |
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `ADMIN_NAME` | First startup bootstrap only |
 | `INBOUND_TOKEN` | Optional random secret for inbound webhook |
@@ -76,8 +79,8 @@ With no provider configured, outbound queue entries stay queued; **no emails or 
 
 ## Engineering, safety and limitations
 
-- Role/owner checks on server, scrypt password hashes, hashed opaque sessions, SameSite/HttpOnly cookies, CSRF custom header, parameterized SQLite queries, CSP, bounded imports including archive expansion preflight, immutable activity history, deduplication, transactions and stale-write protection.
-- Run only one server process against one durable SQLite database for the initial deployment. Deploy behind HTTPS, protect and encrypt volumes/backups, restrict access, rotate secrets, set up reverse-proxy rate limits including inbound webhook, monitoring and retention procedures. Never deploy SQLite to an ephemeral Vercel/serverless disk. Use a persistent VM/container instead or migrate to a managed database.
+- Role/owner checks on server, scrypt password hashes, hashed opaque sessions, SameSite/HttpOnly cookies, CSRF custom header, MongoDB query filters, CSP, bounded imports including archive expansion preflight, immutable activity history, deduplication, transactions and stale-write protection.
+- Use one application process for the delivery worker. Use authenticated MongoDB with TLS, restricted access, backups and monitoring in production. Serve the application over HTTPS.
 - The eligibility reason labels are configurable business-policy decisions (not automatic rejections). Review approved criteria, outreach consent and actual student enrollment proof before production rollout.
 - XLSX dependency is inherited from v1. No external provider or real customer data is required for tests.
 - Security controls are implemented but this is not a certification, load test, penetration test, or production-readiness guarantee.
@@ -88,4 +91,4 @@ With no provider configured, outbound queue entries stay queued; **no emails or 
 npm test
 ```
 
-Tests cover CSV/XLSX HTTP integration, login, ownership, historical attribution, optimistic concurrency, import preview, retry counters, round robin, deactivation, archives, consent and campaign gating, provider result attribution, notifications and v1 migration. All test contacts and credentials are synthetic.
+Tests use temporary databases on localhost:27017 or TEST_MONGODB_URI. Use a dedicated development replica set. Tests cover CSV/XLSX HTTP integration, login, ownership, historical attribution, optimistic concurrency, import preview, retry counters, round robin, deactivation, archives, consent and campaign gating, provider result attribution, notifications and v1 migration. All test contacts and credentials are synthetic.
